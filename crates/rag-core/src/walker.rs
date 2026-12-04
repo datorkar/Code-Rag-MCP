@@ -30,6 +30,9 @@ pub fn walk(cfg: &IndexConfig, cancel: &AtomicBool) -> Result<Vec<WalkedFile>> {
         cfg.ignore_dirs.iter().map(|d| d.to_ascii_lowercase()).collect();
     let exts: HashSet<String> =
         cfg.allowed_extensions.iter().map(|e| e.trim_start_matches('.').to_ascii_lowercase()).collect();
+    let include = IncludeFilter::new(&cfg.include_dirs);
+    let include_dirs = include.clone();
+    let root_for_filter = root.clone();
 
     let walker = WalkBuilder::new(&root)
         .hidden(true)
@@ -44,7 +47,11 @@ pub fn walk(cfg: &IndexConfig, cancel: &AtomicBool) -> Result<Vec<WalkedFile>> {
                 return true;
             }
             let name = e.file_name().to_string_lossy().to_ascii_lowercase();
-            !ignore_dirs.contains(&name)
+            if ignore_dirs.contains(&name) {
+                return false;
+            }
+            // Skip whole subtrees that can't contain an included folder.
+            include_dirs.is_empty() || include_dirs.may_contain(&rel_path(&root_for_filter, e.path()))
         })
         .build();
 
@@ -71,6 +78,10 @@ pub fn walk(cfg: &IndexConfig, cancel: &AtomicBool) -> Result<Vec<WalkedFile>> {
         if !ext_ok {
             continue;
         }
+        let rel = rel_path(&root, path);
+        if !include.is_empty() && !include.includes(&rel) {
+            continue;
+        }
         let Ok(meta) = entry.metadata() else { continue };
         if meta.len() > cfg.max_file_bytes || meta.len() == 0 {
             continue;
@@ -82,7 +93,7 @@ pub fn walk(cfg: &IndexConfig, cancel: &AtomicBool) -> Result<Vec<WalkedFile>> {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         out.push(WalkedFile {
-            rel_path: rel_path(&root, path),
+            rel_path: rel,
             abs_path: path.to_path_buf(),
             size: meta.len(),
             mtime_ns,
@@ -90,6 +101,82 @@ pub fn walk(cfg: &IndexConfig, cancel: &AtomicBool) -> Result<Vec<WalkedFile>> {
     }
     out.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     Ok(out)
+}
+
+/// Include folders: paths relative to the root, `/`-separated, case-insensitive;
+/// `*` / `?` match within one folder name, `**` matches any number of folders.
+/// A matching folder includes everything below it.
+#[derive(Clone, Default)]
+struct IncludeFilter {
+    patterns: Vec<Vec<String>>,
+}
+
+impl IncludeFilter {
+    fn new(dirs: &[String]) -> Self {
+        Self {
+            patterns: dirs
+                .iter()
+                .map(|d| d.to_ascii_lowercase().split('/').filter(|s| !s.is_empty()).map(String::from).collect())
+                .filter(|p: &Vec<String>| !p.is_empty())
+                .collect(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.patterns.is_empty()
+    }
+
+    /// `rel` (file or folder) lies in an included folder.
+    fn includes(&self, rel: &str) -> bool {
+        let segs: Vec<String> = rel.to_ascii_lowercase().split('/').map(String::from).collect();
+        let segs: Vec<&str> = segs.iter().map(|s| s.as_str()).collect();
+        (1..=segs.len()).any(|k| self.patterns.iter().any(|p| seg_match(p, &segs[..k], false)))
+    }
+
+    /// Folder `rel` is included, or an included folder may lie below it.
+    fn may_contain(&self, rel: &str) -> bool {
+        let segs: Vec<String> = rel.to_ascii_lowercase().split('/').map(String::from).collect();
+        let segs: Vec<&str> = segs.iter().map(|s| s.as_str()).collect();
+        self.includes(rel) || self.patterns.iter().any(|p| seg_match(p, &segs, true))
+    }
+}
+
+/// Match path segments against pattern segments. With `prefix`, a path that
+/// runs out while pattern segments remain still matches (a possible ancestor).
+fn seg_match(pat: &[String], path: &[&str], prefix: bool) -> bool {
+    match (pat.first(), path.first()) {
+        (None, None) => true,
+        (None, Some(_)) => false,
+        (Some(_), None) => prefix || pat.iter().all(|p| p == "**"),
+        (Some(p), Some(_)) if p == "**" => seg_match(&pat[1..], path, prefix) || seg_match(pat, &path[1..], prefix),
+        (Some(p), Some(s)) => wildcard(p, s) && seg_match(&pat[1..], &path[1..], prefix),
+    }
+}
+
+/// `*` and `?` within one name.
+fn wildcard(p: &str, s: &str) -> bool {
+    let (p, s): (Vec<char>, Vec<char>) = (p.chars().collect(), s.chars().collect());
+    let (mut pi, mut si, mut star, mut mark) = (0usize, 0usize, None::<usize>, 0usize);
+    while si < s.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == s[si]) {
+            pi += 1;
+            si += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            mark = si;
+            pi += 1;
+        } else if let Some(st) = star {
+            pi = st + 1;
+            mark += 1;
+            si = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 fn rel_path(root: &Path, path: &Path) -> String {
@@ -178,5 +265,55 @@ mod tests {
         let files = walk(&cfg, &AtomicBool::new(false)).unwrap();
         let names: Vec<_> = files.iter().map(|f| f.rel_path.as_str()).collect();
         assert_eq!(names, vec!["Source/Private/A.H", "Source/Private/A.cpp"]);
+    }
+
+    #[test]
+    fn include_dirs_limit_the_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        for p in [
+            "Source/Runtime/Engine/Private/A.cpp",
+            "Source/Editor/UnrealEd/B.cpp",
+            "Source/Programs/Tool/C.cpp",
+            "Source/ThirdParty/Lib/D.cpp",
+            "Plugins/Runtime/Foo/Source/Foo/E.cpp",
+            "Plugins/Runtime/Foo/Content/F.cpp",
+            "Plugins/Bar/Source/Bar/Linux/G.cpp",
+            "Shaders/Private/H.usf",
+        ] {
+            let f = r.join(p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, "x").unwrap();
+        }
+        let cfg = IndexConfig {
+            root_path: r.to_string_lossy().into(),
+            allowed_extensions: vec![".cpp".into(), ".usf".into()],
+            include_dirs: vec!["source/runtime".into(), "Source/Editor".into(), "Plugins/**/Source".into(), "Shaders".into()],
+            ignore_dirs: vec!["Linux".into()],
+            ..Default::default()
+        };
+        let files = walk(&cfg, &AtomicBool::new(false)).unwrap();
+        let names: Vec<_> = files.iter().map(|f| f.rel_path.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "Plugins/Runtime/Foo/Source/Foo/E.cpp",
+                "Shaders/Private/H.usf",
+                "Source/Editor/UnrealEd/B.cpp",
+                "Source/Runtime/Engine/Private/A.cpp",
+            ]
+        );
+    }
+
+    #[test]
+    fn include_filter_matching() {
+        let f = IncludeFilter::new(&["Plugins/*/Source".into(), "Source/Run*".into()]);
+        assert!(f.includes("plugins/Foo/Source/X.cpp"));
+        assert!(!f.includes("Plugins/A/B/Source/X.cpp"));
+        assert!(f.may_contain("Plugins"));
+        assert!(f.may_contain("Plugins/Foo"));
+        assert!(!f.may_contain("Content"));
+        assert!(f.includes("Source/Runtime/A.h"));
+        assert!(!f.may_contain("Source/Editor"));
     }
 }

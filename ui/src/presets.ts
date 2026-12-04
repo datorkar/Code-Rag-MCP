@@ -6,6 +6,14 @@ export const EXTENSION_PRESETS: Record<string, string[]> = {
   Python: [".py", ".pyi"],
 };
 
+/** Include folders, relative to the index root. */
+export const INCLUDE_PRESETS: Record<string, string[]> = {
+  "UE Engine (root = Engine)": ["Source/Runtime", "Source/Editor", "Source/Developer", "Plugins/**/Source", "Shaders"],
+  "UE Engine runtime only": ["Source/Runtime", "Plugins/**/Source/Runtime", "Shaders"],
+  "UE Project": ["Source", "Plugins/**/Source", "Config"],
+  "Project plugins": ["Plugins/**/Source"],
+};
+
 export const IGNORE_PRESETS: Record<string, string[]> = {
   "UE5 Build Output": ["Binaries", "Build", "DerivedDataCache", "Intermediate", "Saved"],
   "UE5 Content / 3rd party": ["Content", "ThirdParty"],
@@ -21,6 +29,7 @@ export const DEFAULT_INDEX = {
   root_path: "",
   embed_model: "jinaai/jina-embeddings-v2-base-code",
   allowed_extensions: EXTENSION_PRESETS["Unreal Project"],
+  include_dirs: [] as string[],
   ignore_dirs: [...IGNORE_PRESETS["UE5 Build Output"], ...IGNORE_PRESETS["UE5 Content / 3rd party"]],
   chunk_size: 2000,
   chunk_overlap: 200,

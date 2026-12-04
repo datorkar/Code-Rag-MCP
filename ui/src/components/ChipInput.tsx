@@ -6,14 +6,16 @@ interface Props {
   placeholder?: string;
   presets?: Record<string, string[]>;
   normalize?: (s: string) => string;
+  /** Split typed text on whitespace too (off for values that may contain spaces). */
+  splitOnSpace?: boolean;
 }
 
-export function ChipInput({ values, onChange, placeholder, presets, normalize = (s) => s }: Props) {
+export function ChipInput({ values, onChange, placeholder, presets, normalize = (s) => s, splitOnSpace = true }: Props) {
   const [draft, setDraft] = useState("");
 
   const add = (raw: string) => {
     const items = raw
-      .split(/[,\s;]+/)
+      .split(splitOnSpace ? /[,\s;]+/ : /[,;\n]+/)
       .map((s) => normalize(s.trim()))
       .filter(Boolean)
       .filter((s) => !values.includes(s));
@@ -22,7 +24,7 @@ export function ChipInput({ values, onChange, placeholder, presets, normalize = 
   };
 
   const onKey = (e: KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === "Enter" || e.key === "," || e.key === " ") {
+    if (e.key === "Enter" || e.key === "," || (splitOnSpace && e.key === " ")) {
       e.preventDefault();
       add(draft);
     } else if (e.key === "Backspace" && !draft && values.length) {

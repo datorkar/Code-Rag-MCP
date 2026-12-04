@@ -159,6 +159,9 @@ pub struct IndexConfig {
     pub root_path: String,
     pub embed_model: String,
     pub allowed_extensions: Vec<String>,
+    /// Optional allow-list of folders relative to `root_path` (`Source/Runtime`,
+    /// `Plugins/**/Source`); empty = the whole root. `ignore_dirs` still applies.
+    pub include_dirs: Vec<String>,
     pub ignore_dirs: Vec<String>,
     pub chunk_size: usize,
     pub chunk_overlap: usize,
@@ -181,6 +184,7 @@ impl Default for IndexConfig {
             root_path: String::new(),
             embed_model: DEFAULT_EMBED_MODEL.into(),
             allowed_extensions: vec![".cpp".into(), ".h".into()],
+            include_dirs: vec![],
             ignore_dirs: vec![],
             chunk_size: 2000,
             chunk_overlap: 200,
@@ -235,6 +239,18 @@ impl IndexConfig {
             .filter(|d| !d.is_empty())
             .collect();
         self.ignore_dirs.dedup();
+        let mut includes: Vec<String> = Vec::new();
+        for d in &self.include_dirs {
+            let d = d.trim().replace('\\', "/");
+            let d = d.trim_start_matches("./").trim_matches('/').to_string();
+            if d.split('/').any(|s| s == "..") {
+                bail!("include folder '{d}' must stay inside the root folder");
+            }
+            if !d.is_empty() && !includes.contains(&d) {
+                includes.push(d);
+            }
+        }
+        self.include_dirs = includes;
         if self.auto_update_cooldown_hours < 0.0 || !self.auto_update_cooldown_hours.is_finite() {
             self.auto_update_cooldown_hours = 0.0;
         }

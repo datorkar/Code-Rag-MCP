@@ -315,8 +315,8 @@ async fn sync_inner(
     // unmounted drive / unsynced workspace, not a real mass delete: keep the index.
     if files.is_empty() && !manifest.files.is_empty() && !opts.force_full {
         bail!(
-            "no matching files found under '{}' (previously {}); is the folder/drive available? \
-             Use Full rebuild if the files were really removed.",
+            "no matching files found under '{}' (previously {}); is the folder/drive available, and do the \
+             include folders / extensions still match? Use Full rebuild if the files were really removed.",
             cfg.root_path,
             manifest.files.len()
         );

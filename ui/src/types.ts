@@ -9,6 +9,7 @@ export interface IndexConfig {
   root_path: string;
   embed_model: string;
   allowed_extensions: string[];
+  include_dirs: string[];
   ignore_dirs: string[];
   chunk_size: number;
   chunk_overlap: number;

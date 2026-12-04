@@ -93,6 +93,9 @@ impl RagServer {
             if let Some(d) = &c.description {
                 let _ = writeln!(out, "  description: {d}");
             }
+            if !c.include_dirs.is_empty() {
+                let _ = writeln!(out, "  folders: {}", c.include_dirs.join(", "));
+            }
             let _ = writeln!(
                 out,
                 "  root: {}\n  extensions: {}\n  model: {}\n  chunks: {}\n  last_indexed: {}\n  status: {status}{}",

@@ -118,7 +118,7 @@ Environment variables: `LOCAL_CODE_RAG_HOME` (data dir), `LOCAL_CODE_RAG_WINML_D
 
 ## How indexing works
 
-1. **Walk** `root_path` with `ignore` (respects `.gitignore`, skips `ignore_dirs` by name at any depth, filters extensions, skips files over `max_file_bytes`).
+1. **Walk** `root_path` with `ignore` (respects `.gitignore`, skips `ignore_dirs` by name at any depth, filters extensions, skips files over `max_file_bytes`). Optional `include_dirs` (root-relative, case-insensitive, `*`/`?` within a name, `**` across folders) restrict the walk; subtrees that can't contain an included folder are not entered. Changing them needs no rebuild: the next sync adds/removes the affected files.
 2. **Hash** in parallel with blake3. Files whose size and mtime match the manifest aren't re-read, so a no-change sync is a directory walk. An empty scan of a previously indexed folder aborts instead of deleting everything (unless *Full rebuild*).
 3. **Boilerplate detection** (full rebuilds only): each file's leading comment block is normalised (years → `#`, whitespace collapsed) and hashed; blocks that start ≥5% of files (min. 20) are stored in the manifest and skipped by the chunker (`rag_core::boilerplate`).
 4. **Diff** against the manifest; delete chunks of removed/changed files (their vectors are kept by text hash for reuse).

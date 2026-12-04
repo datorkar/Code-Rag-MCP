@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import type { IndexConfig, ModelSpec } from "../types";
-import { EXTENSION_PRESETS, IGNORE_PRESETS, slugify } from "../presets";
+import { EXTENSION_PRESETS, IGNORE_PRESETS, INCLUDE_PRESETS, slugify } from "../presets";
 import { ChipInput } from "./ChipInput";
 import { Modal } from "./Modal";
 
@@ -38,6 +38,23 @@ export function IndexModal({ initial, isNew, models, onClose, onSave }: Props) {
         setIx((p) => ({ ...p, root_path: dir, name: base, id: idTouched ? p.id : slugify(base) }));
       }
     }
+  };
+
+  /** Pick a folder inside the root and add it as an include path. */
+  const pickInclude = async () => {
+    if (!ix.root_path) return;
+    const dir = await open({ directory: true, multiple: false, defaultPath: ix.root_path });
+    if (typeof dir !== "string") return;
+    const norm = (p: string) => p.replace(/\\/g, "/").replace(/\/+$/, "");
+    const root = norm(ix.root_path);
+    const d = norm(dir);
+    if (d.toLowerCase() === root.toLowerCase()) return;
+    if (!d.toLowerCase().startsWith(root.toLowerCase() + "/")) {
+      setError("That folder is not inside the root folder.");
+      return;
+    }
+    const rel = d.slice(root.length + 1);
+    if (!ix.include_dirs.includes(rel)) set("include_dirs", [...ix.include_dirs, rel]);
   };
 
   const submit = async (rebuild: boolean) => {
@@ -217,6 +234,28 @@ export function IndexModal({ initial, isNew, models, onClose, onSave }: Props) {
             presets={EXTENSION_PRESETS}
             normalize={(s) => (s ? (s.startsWith(".") ? s : `.${s}`).toLowerCase() : s)}
           />
+        </div>
+
+        <div className="col-span-2">
+          <div className="flex items-end justify-between">
+            <label className="label">Include folders (optional; relative to the root, empty = everything)</label>
+            <button type="button" className="btn-ghost mb-1 px-2 py-0.5 text-xs" onClick={pickInclude} disabled={!ix.root_path}>
+              Add folder…
+            </button>
+          </div>
+          <ChipInput
+            values={ix.include_dirs ?? []}
+            onChange={(v) => set("include_dirs", v)}
+            placeholder="Source/Runtime  Plugins/**/Source"
+            presets={INCLUDE_PRESETS}
+            splitOnSpace={false}
+            normalize={(s) => s.replace(/\\/g, "/").replace(/^\.?\/+|\/+$/g, "")}
+          />
+          <p className="mt-1 text-xs text-zinc-500">
+            Only these folders are indexed (and everything below them). <code className="font-mono">*</code> matches
+            within a folder name, <code className="font-mono">**</code> any number of folders, e.g.{" "}
+            <code className="font-mono">Plugins/**/Source</code>. Ignore directories below still apply.
+          </p>
         </div>
 
         <div className="col-span-2">
