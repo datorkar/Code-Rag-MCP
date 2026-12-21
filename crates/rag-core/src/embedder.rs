@@ -10,6 +10,7 @@ use fastembed::{EmbeddingModel, TextEmbedding, TextInitOptions};
 use serde::Serialize;
 
 use crate::config::{ExecutionProvider, ModelVariant};
+use crate::download::{self, OnDownload};
 
 /// Model description for the GUI dropdown / MCP output.
 #[derive(Debug, Clone, Serialize)]
@@ -308,18 +309,37 @@ impl Embedder {
 
 pub type SharedEmbedder = Arc<Mutex<Embedder>>;
 
-static EMBEDDERS: OnceLock<Mutex<HashMap<String, SharedEmbedder>>> = OnceLock::new();
-static RERANKERS: OnceLock<Mutex<HashMap<String, SharedReranker>>> = OnceLock::new();
+/// Loaded models by key. Each key has its own lock, so parallel first uses of
+/// a model load it once while other models stay usable.
+struct ModelCache<T>(OnceLock<Mutex<HashMap<String, Slot<T>>>>);
+type Slot<T> = Arc<Mutex<Option<T>>>;
+
+impl<T: Clone> ModelCache<T> {
+    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, Slot<T>>> {
+        self.0.get_or_init(Default::default).lock().unwrap()
+    }
+
+    fn get_or_load(&self, key: String, load: impl FnOnce() -> Result<T>) -> Result<T> {
+        let slot = self.map().entry(key).or_default().clone();
+        // A panic while loading leaves the slot empty, which is still valid.
+        let mut loaded = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(m) = &*loaded {
+            return Ok(m.clone());
+        }
+        let m = load()?;
+        *loaded = Some(m.clone());
+        Ok(m)
+    }
+}
+
+static EMBEDDERS: ModelCache<SharedEmbedder> = ModelCache(OnceLock::new());
+static RERANKERS: ModelCache<SharedReranker> = ModelCache(OnceLock::new());
 
 /// Drop all loaded ONNX sessions (e.g. after new execution providers were
 /// installed); they are recreated lazily on next use.
 pub fn clear_caches() {
-    if let Some(c) = EMBEDDERS.get() {
-        c.lock().unwrap().clear();
-    }
-    if let Some(c) = RERANKERS.get() {
-        c.lock().unwrap().clear();
-    }
+    EMBEDDERS.map().clear();
+    RERANKERS.map().clear();
 }
 
 static LAST_USE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -335,16 +355,13 @@ fn touch() {
 /// Drop the extra per-worker sessions (worker > 0) after a sync; worker 0
 /// stays loaded for searches.
 pub fn drop_worker_sessions() {
-    if let Some(c) = EMBEDDERS.get() {
-        c.lock().unwrap().retain(|k, _| k.ends_with("|w0"));
-    }
+    EMBEDDERS.map().retain(|k, _| k.ends_with("|w0"));
 }
 
 /// Unload every model if none was used for `idle`. Sessions still held by a
 /// running sync stay alive until it finishes. Returns true if anything was unloaded.
 pub fn unload_if_idle(idle: std::time::Duration) -> bool {
-    let empty = EMBEDDERS.get().is_none_or(|c| c.lock().unwrap().is_empty())
-        && RERANKERS.get().is_none_or(|c| c.lock().unwrap().is_empty());
+    let empty = EMBEDDERS.map().is_empty() && RERANKERS.map().is_empty();
     if empty || now_secs().saturating_sub(LAST_USE.load(std::sync::atomic::Ordering::Relaxed)) < idle.as_secs() {
         return false;
     }
@@ -377,13 +394,62 @@ pub fn cached_worker(
 ) -> Result<SharedEmbedder> {
     touch();
     let key = format!("{}|{ep:?}|{max_length}|{variant:?}|t{threads:?}|w{worker}", model_name.to_ascii_lowercase());
-    let cache = EMBEDDERS.get_or_init(Default::default);
-    if let Some(e) = cache.lock().unwrap().get(&key) {
-        return Ok(e.clone());
+    EMBEDDERS.get_or_load(key, || {
+        Ok(Arc::new(Mutex::new(Embedder::load_with(model_name, ep, cache_dir, max_length, variant, threads)?)))
+    })
+}
+
+/// Download the model file [`Embedder::load_with`] will use, if it is missing.
+pub async fn ensure_model(
+    model_name: &str,
+    variant: ModelVariant,
+    cache_dir: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+    on_progress: OnDownload<'_>,
+) -> Result<()> {
+    let model = resolve_model(model_name)?;
+    let (repo, files) = {
+        let info = TextEmbedding::get_model_info(&model)?;
+        (info.model_code.clone(), with_extra(&info.model_file, &info.additional_files))
+    };
+    ensure_files(cache_dir, &repo, variant.onnx_file(), files, cancel, on_progress).await
+}
+
+/// Same for the reranker, so the first search does not have to wait for it.
+pub async fn ensure_reranker(
+    name: &str,
+    fp16: bool,
+    cache_dir: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+    on_progress: OnDownload<'_>,
+) -> Result<()> {
+    let model = resolve_reranker(name)?;
+    let info = TextRerank::get_model_info(&model);
+    let files = with_extra(&info.model_file, &info.additional_files);
+    ensure_files(cache_dir, &info.model_code, fp16.then_some(FP16_FILE), files, cancel, on_progress).await
+}
+
+fn with_extra(file: &str, extra: &[String]) -> Vec<String> {
+    std::iter::once(file.to_string()).chain(extra.iter().cloned()).collect()
+}
+
+/// The variant file when the repo has it, else the standard files (the same
+/// fallback as when loading).
+async fn ensure_files(
+    cache_dir: &Path,
+    repo: &str,
+    variant: Option<&str>,
+    files: Vec<String>,
+    cancel: &std::sync::atomic::AtomicBool,
+    on_progress: OnDownload<'_>,
+) -> Result<()> {
+    if let Some(v) = variant {
+        match download::fetch(cache_dir, repo, &[v.to_string()], cancel, &mut *on_progress).await {
+            Err(e) if !e.is::<crate::Cancelled>() => tracing::warn!("{e:#}; using FP32"),
+            r => return r,
+        }
     }
-    let e = Arc::new(Mutex::new(Embedder::load_with(model_name, ep, cache_dir, max_length, variant, threads)?));
-    cache.lock().unwrap().insert(key, e.clone());
-    Ok(e)
+    download::fetch(cache_dir, repo, &files, cancel, on_progress).await
 }
 
 /// Chunk size (characters) that fits a model's context: ~2.75 chars/token
@@ -457,10 +523,10 @@ pub type SharedReranker = Arc<Mutex<TextRerank>>;
 pub fn cached_reranker(name: &str, ep: ExecutionProvider, cache_dir: &Path, fp16: bool) -> Result<SharedReranker> {
     touch();
     let key = format!("{}|{ep:?}|fp16={fp16}", name.to_ascii_lowercase());
-    let cache = RERANKERS.get_or_init(Default::default);
-    if let Some(r) = cache.lock().unwrap().get(&key) {
-        return Ok(r.clone());
-    }
+    RERANKERS.get_or_load(key, || load_reranker(name, ep, cache_dir, fp16))
+}
+
+fn load_reranker(name: &str, ep: ExecutionProvider, cache_dir: &Path, fp16: bool) -> Result<SharedReranker> {
     let model = resolve_reranker(name)?;
     tracing::info!("loading reranker {name} (ep {ep:?}, fp16 {fp16})");
     let (eps, policy) = crate::runtime::session_plan(ep);
@@ -487,27 +553,20 @@ pub fn cached_reranker(name: &str, ep: ExecutionProvider, cache_dir: &Path, fp16
     } else {
         None
     };
-    let r = Arc::new(Mutex::new(match fp16_model {
+    Ok(Arc::new(Mutex::new(match fp16_model {
         Some(r) => r,
         None => TextRerank::try_new(opts).with_context(|| format!("initialising reranker {name}"))?,
-    }));
-    cache.lock().unwrap().insert(key, r.clone());
-    Ok(r)
+    })))
 }
 
 // --- FP16 variants ------------------------------------------------------------
 
 /// Downloads (or reuses from the model cache) a file of a Hugging Face repo.
 fn hf_file(cache_dir: &Path, repo: &str, file: &str) -> Result<std::path::PathBuf> {
-    let cache = hf_hub::Cache::new(std::env::var("HF_HOME").map(std::path::PathBuf::from).unwrap_or(cache_dir.to_path_buf()));
-    if let Some(p) = cache.model(repo.to_string()).get(file) {
+    if let Some(p) = download::cache(cache_dir).model(repo.to_string()).get(file) {
         return Ok(p);
     }
-    let api = hf_hub::api::sync::ApiBuilder::from_cache(cache)
-        .with_progress(false)
-        .build()
-        .context("initialising Hugging Face client")?;
-    api.model(repo.to_string()).get(file).with_context(|| format!("downloading {repo}/{file}"))
+    download::api(cache_dir)?.model(repo.to_string()).get(file).with_context(|| format!("downloading {repo}/{file}"))
 }
 
 fn tokenizer_files(cache_dir: &Path, repo: &str) -> Result<fastembed::TokenizerFiles> {

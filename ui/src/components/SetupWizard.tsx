@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { api } from "../api";
 import type { GlobalSettings, GpuStatus, HardwareSummary, ModelSpec, WinmlProgress } from "../types";
+import { Field } from "./Modal";
 
 const STEPS = ["Welcome", "Hardware", "Model", "Claude Code", "Done"] as const;
 
@@ -42,11 +43,20 @@ export function SetupWizard({
       .hardwareSummary()
       .then((h) => {
         setHw(h);
-        setChoice({
-          active_embed_model: h.recommendation.model,
-          default_precision: h.recommendation.precision,
-          resource_mode: h.recommendation.resource_mode,
-        });
+        // Running the setup again keeps what is set; the recommendation is only marked.
+        setChoice(
+          settings.setup_completed
+            ? {
+                active_embed_model: settings.active_embed_model,
+                default_precision: settings.default_precision,
+                resource_mode: settings.resource_mode,
+              }
+            : {
+                active_embed_model: h.recommendation.model,
+                default_precision: h.recommendation.precision,
+                resource_mode: h.recommendation.resource_mode,
+              },
+        );
       })
       .catch((e) => setError(String(e)));
     refreshGpu();
@@ -67,7 +77,11 @@ export function SetupWizard({
 
   const pending = gpu?.providers.filter((p) => p.certified && p.ready_state !== "ready") ?? [];
   const ready = gpu?.providers.filter((p) => p.ready_state === "ready") ?? [];
-  const recommended = useMemo(() => models.filter((m) => m.recommended), [models]);
+  // The recommended models, plus the current one when it is another.
+  const shown = useMemo(
+    () => models.filter((m) => m.recommended || (settings.setup_completed && m.id === settings.active_embed_model)),
+    [models, settings],
+  );
 
   const installProviders = async () => {
     setError(null);
@@ -99,7 +113,7 @@ export function SetupWizard({
       const next: GlobalSettings =
         skipped || !choice
           ? { ...settings, setup_completed: true }
-          : { ...settings, ...choice, execution_provider: "auto", setup_completed: true };
+          : { ...settings, ...choice, setup_completed: true };
       await onFinish(next, addIndex);
     } catch (e) {
       setError(String(e));
@@ -110,7 +124,7 @@ export function SetupWizard({
   const spec = (id: string) => models.find((m) => m.id === id);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/95 p-4">
+    <div role="dialog" aria-modal="true" aria-label="Setup" className="fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/95 p-4">
       <div className="flex max-h-full w-full max-w-2xl flex-col rounded-lg border border-zinc-800 bg-zinc-900 shadow-2xl">
         <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-3">
           <div className="flex gap-3 text-xs">
@@ -216,7 +230,7 @@ export function SetupWizard({
               <h2 className="text-lg font-semibold text-zinc-50">Embedding model</h2>
               <p className="rounded bg-indigo-500/10 px-3 py-2 text-xs text-indigo-200">{hw.recommendation.reason}</p>
               <div className="space-y-1.5">
-                {recommended.map((m) => (
+                {shown.map((m) => (
                   <label
                     key={m.id}
                     className={`flex cursor-pointer items-start gap-3 rounded-md border px-3 py-2 ${
@@ -242,9 +256,11 @@ export function SetupWizard({
                 ))}
               </div>
               <div className="grid grid-cols-2 gap-4">
-                <div>
-                  <label className="label">Precision for new indexes</label>
+                <Field label="Precision for new indexes">
+                  {(id) => (
+                  
                   <select
+                    id={id}
                     className="input"
                     value={choice.default_precision}
                     onChange={(e) => setChoice({ ...choice, default_precision: e.target.value as Choice["default_precision"] })}
@@ -252,10 +268,13 @@ export function SetupWizard({
                     <option value="standard">Standard (full quality)</option>
                     <option value="int8">INT8 (faster on CPU)</option>
                   </select>
-                </div>
-                <div>
-                  <label className="label">Resource use while indexing</label>
+                  )}
+                </Field>
+                <Field label="Resource use while indexing">
+                  {(id) => (
+                  
                   <select
+                    id={id}
                     className="input"
                     value={choice.resource_mode}
                     onChange={(e) => setChoice({ ...choice, resource_mode: e.target.value as Choice["resource_mode"] })}
@@ -264,7 +283,8 @@ export function SetupWizard({
                     <option value="low">Low (keep the PC responsive)</option>
                     <option value="max">Max (fastest)</option>
                   </select>
-                </div>
+                  )}
+                </Field>
               </div>
               {spec(choice.active_embed_model) && spec(choice.active_embed_model)!.max_context <= 512 && (
                 <p className="text-xs text-zinc-500">This model reads short chunks; chunk size is adjusted automatically.</p>

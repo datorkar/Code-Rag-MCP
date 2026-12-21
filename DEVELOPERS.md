@@ -139,14 +139,18 @@ Environment variables: `LOCAL_CODE_RAG_HOME` (data dir), `LOCAL_CODE_RAG_WINML_D
 4. Merge overlapping/adjacent hits of the same file (text re-read from disk), keep `limit`.
 5. Trim each hit to the `snippet_max_lines` lines that best match the query terms.
 
-**Auto-sync on search** runs inline only when `auto_update_on_search` is on, the cooldown has passed, at most `auto_sync_max_files` files changed and no full rebuild is needed; otherwise the search answers from existing data with a note. If the app is indexing, search proceeds on the last committed data (LanceDB reads are MVCC-safe).
+**Auto-sync on search**: the search answers from the index as it is. If `auto_update_on_search` is on and the cooldown (default 5 minutes) has passed, it then starts a background sync of at most `auto_sync_max_files` files (`Engine::start_auto_sync`); the next search reports what it changed. Refused or failed syncs are not retried on every search: the wait doubles from 10 minutes to 2 hours (too many changes) or 1 minute to 1 hour (errors), and ends early when the index is built or its settings change. If the app is indexing, search proceeds on the last committed data (LanceDB reads are MVCC-safe).
+
+**Edited files**: results are compared with the file on disk. Code that moved gets its current line numbers; code that is gone is returned as indexed, marked `outdated`, and never merged with other results.
+
+**Model downloads** go through `download.rs` first, because FastEmbed only reports progress to a terminal. Cancelling a build stops waiting, not the download.
 
 ## MCP tools (`rag-mcp`)
 
 | Tool | Arguments | Purpose |
 |---|---|---|
 | `list_indexes` | – | ids, names, roots, models, chunk counts, last update, status |
-| `search_index` | `index_id`, `query`, `limit` (6), `path_filter`, `extensions` | hybrid search (auto-syncs small changes first) |
+| `search_index` | `index_id`, `query`, `limit` (6), `path_filter`, `extensions` | hybrid search (then syncs small changes in the background) |
 | `reindex_path` | `index_id` | manual incremental sync (full builds only run in the app) |
 
 Manual registration: `claude mcp add --transport stdio --scope user local-code-rag -- "<install dir>\rag-mcp.exe"`. The app's **Install to Claude Code** runs this (the `claude` CLI is resolved on `PATH` and started directly, without a shell).

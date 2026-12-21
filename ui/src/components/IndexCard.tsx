@@ -1,6 +1,7 @@
 import { memo } from "react";
 import type { IndexInfo, Progress } from "../types";
-import { timeAgo } from "../presets";
+import { fmtCooldown, timeAgo } from "../presets";
+import { Menu } from "./Menu";
 
 const BADGE: Record<string, string> = {
   ready: "bg-emerald-500/15 text-emerald-300 border-emerald-600/40",
@@ -18,6 +19,9 @@ const LABEL: Record<string, string> = {
 interface Props {
   ix: IndexInfo;
   progress?: Progress;
+  /** Updated now and then, so "x min ago" stays right. */
+  now: number;
+  onSearch: (ix: IndexInfo) => void;
   onIndex: (ix: IndexInfo, force: boolean) => void;
   onEdit: (ix: IndexInfo) => void;
   onDelete: (ix: IndexInfo) => void;
@@ -26,20 +30,24 @@ interface Props {
 }
 
 /** Memoised: progress events re-render only the card whose job changed. */
-export const IndexCard = memo(function IndexCard({ ix, progress, onIndex, onEdit, onDelete, onAgentsMd, onExport }: Props) {
+export const IndexCard = memo(function IndexCard({ ix, progress, now, onSearch, onIndex, onEdit, onDelete, onAgentsMd, onExport }: Props) {
   const status = progress ? "indexing" : ix.status;
   const busy = status === "indexing";
   const pct =
-    progress && progress.chunks_total > 0
+    progress?.phase === "downloading_model"
+      ? progress.download_total > 0
+        ? (progress.download_done / progress.download_total) * 100
+        : 0
+      : progress && progress.chunks_total > 0
       ? (progress.chunks_embedded / progress.chunks_total) * 100
       : progress && progress.files_total > 0
         ? (progress.files_scanned / progress.files_total) * 100
         : 0;
 
   return (
-    <div className="group relative overflow-hidden rounded-lg border border-zinc-800 bg-zinc-900/60 p-4 hover:border-zinc-700">
+    <div className="relative rounded-lg border border-zinc-800 bg-zinc-900/60 p-4 hover:border-zinc-700">
       {busy && (
-        <div className="absolute inset-x-0 top-0 h-0.5 bg-zinc-800">
+        <div className="absolute inset-x-0 top-0 h-0.5 overflow-hidden rounded-t-lg bg-zinc-800">
           <div className="h-full bg-indigo-500 transition-[width]" style={{ width: `${pct}%` }} />
         </div>
       )}
@@ -73,30 +81,37 @@ export const IndexCard = memo(function IndexCard({ ix, progress, onIndex, onEdit
           <button className="btn-primary" disabled={busy} onClick={() => onIndex(ix, false)}>
             Index now
           </button>
-          <button className="btn-ghost" disabled={busy} onClick={() => onIndex(ix, true)} title="Drop all chunks and rebuild">
-            Full rebuild
+          <button className="btn-ghost" disabled={!ix.last_indexed_at} onClick={() => onSearch(ix)} title="Try a search">
+            Search
           </button>
           <button className="btn-ghost" onClick={() => onAgentsMd(ix)} title="Instructions to paste into the project's AGENTS.md / CLAUDE.md">
             AGENTS.md
           </button>
-          <button className="btn-ghost" disabled={busy || !ix.last_indexed_at} onClick={() => onExport(ix)} title="Share this index as a .lcrag file">
-            Export
-          </button>
           <button className="btn-ghost" onClick={() => onEdit(ix)}>
             Settings
           </button>
-          <button className="btn-danger" disabled={busy} onClick={() => onDelete(ix)}>
-            Delete
-          </button>
+          <Menu
+            label={`More actions for ${ix.name}`}
+            items={[
+              { label: "Full rebuild…", hint: "Drop all chunks and index again", disabled: busy, onSelect: () => onIndex(ix, true) },
+              {
+                label: "Export…",
+                hint: "Share as a .lcrag file",
+                disabled: busy || !ix.last_indexed_at || ix.incomplete,
+                onSelect: () => onExport(ix),
+              },
+              { label: "Delete…", danger: true, disabled: busy, onSelect: () => onDelete(ix) },
+            ]}
+          />
         </div>
       </div>
       <div className="mt-3 grid grid-cols-4 gap-3 border-t border-zinc-800/80 pt-3 text-xs">
         <Stat label="Chunks" value={ix.chunk_count.toLocaleString()} />
         <Stat label="Model" value={ix.embed_model.split("/").pop() ?? ix.embed_model} mono />
-        <Stat label="Last indexed" value={timeAgo(ix.last_indexed_at)} title={ix.last_indexed_at ?? ""} />
+        <Stat label="Last indexed" value={timeAgo(ix.last_indexed_at, now)} title={ix.last_indexed_at ?? ""} />
         <Stat
           label="Auto-sync"
-          value={ix.auto_update_on_search ? `on search · ${ix.auto_update_cooldown_hours}h cooldown` : "off"}
+          value={ix.auto_update_on_search ? `on search, ${fmtCooldown(ix.auto_update_cooldown_hours)}` : "off"}
         />
       </div>
       <div className="mt-2 flex flex-wrap gap-1">

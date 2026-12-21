@@ -75,6 +75,9 @@ impl ModelVariant {
     }
 }
 
+/// Searches look for changed files at most this often (5 minutes).
+pub const DEFAULT_COOLDOWN_HOURS: f64 = 5.0 / 60.0;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -101,7 +104,7 @@ pub struct AppConfig {
     pub reranker_model: Option<String>,
     /// Hybrid candidates fetched per search before reranking.
     pub rerank_candidates: usize,
-    /// Searches only auto-sync when at most this many files changed; larger
+    /// Searches only start a background sync of at most this many changed files; larger
     /// updates (and full builds) are left to the GUI.
     pub auto_sync_max_files: usize,
     /// Results are trimmed to this many lines around the best-matching region.
@@ -191,7 +194,7 @@ impl Default for IndexConfig {
             max_file_bytes: 2 * 1024 * 1024,
             precision: Precision::Standard,
             auto_update_on_search: true,
-            auto_update_cooldown_hours: 24.0,
+            auto_update_cooldown_hours: DEFAULT_COOLDOWN_HOURS,
             last_indexed_at: None,
             chunk_count: 0,
         }
@@ -271,13 +274,12 @@ impl IndexConfig {
 
     /// True if the index has never been built or is older than the cooldown.
     pub fn is_stale(&self, now: DateTime<Utc>) -> bool {
-        match self.last_indexed_at {
-            None => true,
-            Some(t) => {
-                let age_h = (now - t).num_milliseconds() as f64 / 3_600_000.0;
-                age_h >= self.auto_update_cooldown_hours
-            }
-        }
+        self.age_hours(now).is_none_or(|h| h >= self.auto_update_cooldown_hours)
+    }
+
+    /// Hours since the last sync (`None` = never indexed).
+    pub fn age_hours(&self, now: DateTime<Utc>) -> Option<f64> {
+        self.last_indexed_at.map(|t| (now - t).num_milliseconds() as f64 / 3_600_000.0)
     }
 
     /// The settings the stored chunks were built with, taken from the index's

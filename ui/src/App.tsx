@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { ask } from "@tauri-apps/plugin-dialog";
 import { api } from "./api";
-import { DEFAULT_INDEX } from "./presets";
+import { newIndexConfig } from "./presets";
 import type { FinishedEvent, GlobalSettings, IndexConfig, IndexInfo, ModelSpec, Progress, UpdateInfo } from "./types";
 import { IndexCard } from "./components/IndexCard";
 import { IndexModal } from "./components/IndexModal";
@@ -14,6 +14,7 @@ import { GpuModal } from "./components/GpuModal";
 import { ExportModal, ImportModal } from "./components/ShareModals";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { SetupWizard } from "./components/SetupWizard";
+import { SearchModal } from "./components/SearchModal";
 
 type Editing = { ix: IndexConfig; isNew: boolean } | null;
 
@@ -35,8 +36,13 @@ export default function App() {
   const [notice, setNotice] = useState<string | null>(null);
   const [update, setUpdate] = useState<UpdateInfo | null>(null);
   const [showSetup, setShowSetup] = useState(false);
+  const [searchIn, setSearchIn] = useState<string | null>(null);
+  // Re-renders the cards now and then, so "x min ago" stays right.
+  const [now, setNow] = useState(Date.now);
 
   const refresh = useCallback(() => {
+    // Whole minutes, so memoised cards re-render at most once a minute.
+    setNow((n) => (Date.now() - n >= 60_000 ? Date.now() : n));
     api
       .listIndexes()
       // Keep the old array when nothing changed so memoised cards don't re-render on every poll.
@@ -75,6 +81,7 @@ export default function App() {
       const f = e.payload;
       setJobs(({ [f.index_id]: _, ...rest }) => rest);
       setFinished((x) => ({ ...x, [f.index_id]: f }));
+      setNow(Date.now());
       refresh();
     });
     return () => {
@@ -106,6 +113,8 @@ export default function App() {
           files_to_chunk: 0,
           index_step: 0,
           index_steps: 0,
+          download_done: 0,
+          download_total: 0,
           message: null,
         },
       }));
@@ -131,15 +140,25 @@ export default function App() {
   // Stable handlers for the memoised cards.
   const onCardIndex = useCallback((ix: IndexInfo, force: boolean) => startIndex(ix.id, force), [startIndex]);
   const onCardEdit = useCallback((ix: IndexInfo) => setEditing({ ix, isNew: false }), []);
-  const newIndex = () =>
-    setEditing({
-      ix: {
-        ...DEFAULT_INDEX,
-        embed_model: settings?.active_embed_model ?? DEFAULT_INDEX.embed_model,
-        precision: settings?.default_precision ?? DEFAULT_INDEX.precision,
-      },
-      isNew: true,
-    });
+  const onCardSearch = useCallback((ix: IndexInfo) => setSearchIn(ix.id), []);
+  const newIndex = () => setEditing({ ix: newIndexConfig(settings, models), isNew: true });
+  const searchable = indexes.find((i) => i.last_indexed_at);
+
+  // Ctrl+F opens the search, unless a dialog is open.
+  const shortcut = useRef(() => {});
+  shortcut.current = () => {
+    if (searchable && !document.querySelector("[role=dialog]")) setSearchIn(searchable.id);
+  };
+  useEffect(() => {
+    const h = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        shortcut.current();
+      }
+    };
+    window.addEventListener("keydown", h);
+    return () => window.removeEventListener("keydown", h);
+  }, []);
 
   const saveIndex = async (ix: IndexConfig, rebuild: boolean) => {
     const res = await api.saveIndex(ix, editing?.isNew ? null : (editing?.ix.id ?? null));
@@ -161,6 +180,14 @@ export default function App() {
           </p>
         </div>
         <div className="flex items-center gap-2">
+          <button
+            className="btn-ghost"
+            onClick={() => searchable && setSearchIn(searchable.id)}
+            disabled={!searchable}
+            title="Try a search (Ctrl+F)"
+          >
+            Search
+          </button>
           <button className="btn-ghost" onClick={() => setShowImport(true)}>
             Import
           </button>
@@ -182,7 +209,7 @@ export default function App() {
       {error && (
         <div className="flex items-center justify-between bg-red-500/10 px-5 py-2 text-sm text-red-300">
           <span className="whitespace-pre-wrap">{error}</span>
-          <button onClick={() => setError(null)}>×</button>
+          <button onClick={() => setError(null)} aria-label="Dismiss">×</button>
         </div>
       )}
 
@@ -191,7 +218,7 @@ export default function App() {
       {notice && (
         <div className="flex items-center justify-between bg-amber-500/10 px-5 py-2 text-sm text-amber-300">
           <span>{notice}</span>
-          <button onClick={() => setNotice(null)}>×</button>
+          <button onClick={() => setNotice(null)} aria-label="Dismiss">×</button>
         </div>
       )}
 
@@ -217,6 +244,8 @@ export default function App() {
                 key={ix.id}
                 ix={ix}
                 progress={jobs[ix.id]}
+                now={now}
+                onSearch={onCardSearch}
                 onIndex={onCardIndex}
                 onEdit={onCardEdit}
                 onDelete={deleteIndex}
@@ -247,6 +276,7 @@ export default function App() {
           onSave={saveIndex}
         />
       )}
+      {searchIn && <SearchModal indexes={indexes} initialId={searchIn} onClose={() => setSearchIn(null)} />}
       {exportFor && <ExportModal ix={exportFor} onClose={() => setExportFor(null)} />}
       {showImport && (
         <ImportModal
@@ -284,11 +314,7 @@ export default function App() {
             const saved = await api.saveSettings(s);
             setSettings(saved);
             setShowSetup(false);
-            if (addIndex)
-              setEditing({
-                ix: { ...DEFAULT_INDEX, embed_model: saved.active_embed_model, precision: saved.default_precision },
-                isNew: true,
-              });
+            if (addIndex) setEditing({ ix: newIndexConfig(saved, models), isNew: true });
           }}
         />
       )}

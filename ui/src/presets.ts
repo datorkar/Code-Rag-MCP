@@ -1,3 +1,5 @@
+import type { GlobalSettings, IndexConfig, ModelSpec } from "./types";
+
 export const EXTENSION_PRESETS: Record<string, string[]> = {
   "Unreal Project": [".cpp", ".h", ".cs", ".usf", ".ush", ".ini"],
   "Unreal Engine Headers": [".h", ".hpp", ".inl"],
@@ -36,7 +38,7 @@ export const DEFAULT_INDEX = {
   max_file_bytes: 2 * 1024 * 1024,
   precision: "standard" as const,
   auto_update_on_search: true,
-  auto_update_cooldown_hours: 24,
+  auto_update_cooldown_hours: 5 / 60,
   last_indexed_at: null,
   chunk_count: 0,
 };
@@ -48,9 +50,37 @@ export function slugify(s: string): string {
     .replace(/^-+|-+$/g, "");
 }
 
-export function timeAgo(iso: string | null): string {
+/** Defaults for a new index, with chunks no longer than the model can read. */
+export function newIndexConfig(settings: GlobalSettings | null, models: ModelSpec[]): IndexConfig {
+  const id = settings?.active_embed_model ?? DEFAULT_INDEX.embed_model;
+  const max = models.find((m) => m.id === id)?.max_chunk_chars ?? Infinity;
+  const size = Math.min(DEFAULT_INDEX.chunk_size, max);
+  return {
+    ...DEFAULT_INDEX,
+    embed_model: id,
+    precision: settings?.default_precision ?? DEFAULT_INDEX.precision,
+    chunk_size: size,
+    chunk_overlap: Math.min(DEFAULT_INDEX.chunk_overlap, Math.floor(size / 10)),
+  };
+}
+
+export function fmtBytes(b: number): string {
+  if (b >= 1e9) return `${(b / 1e9).toFixed(2)} GB`;
+  if (b >= 1e6) return `${(b / 1e6).toFixed(b >= 1e8 ? 0 : 1)} MB`;
+  return `${Math.ceil(b / 1e3)} KB`;
+}
+
+/** Cooldown between searches that look for changes. */
+export function fmtCooldown(hours: number): string {
+  const min = Math.round(hours * 60);
+  if (min === 0) return "every search";
+  if (min < 60) return `every ${min} min`;
+  return `every ${Number((min / 60).toFixed(1))} h`;
+}
+
+export function timeAgo(iso: string | null, now: number): string {
   if (!iso) return "never";
-  const s = (Date.now() - new Date(iso).getTime()) / 1000;
+  const s = (now - new Date(iso).getTime()) / 1000;
   if (s < 60) return "just now";
   if (s < 3600) return `${Math.floor(s / 60)} min ago`;
   if (s < 86400) return `${Math.floor(s / 3600)} h ago`;

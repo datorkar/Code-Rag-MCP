@@ -3,7 +3,7 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import { api } from "../api";
 import type { ExportMeta, IndexInfo } from "../types";
 import { slugify } from "../presets";
-import { Modal } from "./Modal";
+import { Field, Modal } from "./Modal";
 
 const FILTER = [{ name: "Code RAG index", extensions: ["lcrag"] }];
 const mb = (b: number) => `${(b / 1e6).toFixed(b > 1e8 ? 0 : 1)} MB`;
@@ -49,8 +49,11 @@ export function ExportModal({ ix, onClose }: { ix: IndexInfo; onClose: () => voi
         file that others can import instead of indexing from scratch. Vectors are stored in FP16 (same search results, half
         the size). The file contains the source text — only share it with people allowed to have that source.
       </p>
-      <label className="label">Label (shown to whoever imports it)</label>
-      <input className="input" value={label} placeholder="e.g. Unreal Engine 5.8.0 Runtime" onChange={(e) => setLabel(e.target.value)} />
+      <Field label="Label (shown to whoever imports it)">
+        {(id) => (
+          <input id={id} className="input" value={label} placeholder="e.g. Unreal Engine 5.8.0 Runtime" onChange={(e) => setLabel(e.target.value)} />
+        )}
+      </Field>
       {msg && (
         <p className={`mt-3 rounded px-3 py-2 text-xs whitespace-pre-wrap ${msg.ok ? "bg-emerald-500/10 text-emerald-300" : "bg-red-500/10 text-red-300"}`}>
           {msg.text}
@@ -132,15 +135,16 @@ export function ImportModal({ onClose, onImported }: { onClose: () => void; onIm
       }
     >
       <div className="space-y-4">
-        <div>
-          <label className="label">Export file</label>
+        <Field label="Export file">
+          {(fid) => (
           <div className="flex gap-2">
-            <input className="input font-mono" readOnly value={file ?? ""} placeholder="something.lcrag" />
+            <input id={fid} className="input font-mono" readOnly value={file ?? ""} placeholder="something.lcrag" />
             <button className="btn-ghost shrink-0" onClick={pickFile}>
               Browse…
             </button>
           </div>
-        </div>
+          )}
+        </Field>
         {meta && (
           <div className="grid grid-cols-2 gap-x-4 gap-y-1 rounded-md border border-zinc-800 bg-zinc-950/60 p-3 text-xs">
             <span className="text-zinc-500">Label</span>
@@ -157,27 +161,28 @@ export function ImportModal({ onClose, onImported }: { onClose: () => void; onIm
             </span>
           </div>
         )}
-        <div>
-          <label className="label">Your copy of the source</label>
+        <Field
+          label="Your copy of the source"
+          hint="Every chunk is checked against these files; anything missing or different is re-indexed locally."
+        >
+          {(fid) => (
           <div className="flex gap-2">
-            <input className="input font-mono" value={root} placeholder="C:\Program Files\Epic Games\UE_5.8\Engine\Source\Runtime" onChange={(e) => setRoot(e.target.value)} />
+            <input id={fid} className="input font-mono" value={root} placeholder="C:\Program Files\Epic Games\UE_5.8\Engine\Source\Runtime" onChange={(e) => setRoot(e.target.value)} />
             <button className="btn-ghost shrink-0" onClick={pickRoot}>
               Browse…
             </button>
           </div>
-          <p className="mt-1 text-xs text-zinc-500">
-            Every chunk is checked against these files; anything missing or different is re-indexed locally.
-          </p>
-        </div>
+          )}
+        </Field>
         <div className="grid grid-cols-2 gap-4">
-          <div>
-            <label className="label">Name</label>
-            <input className="input" value={name} onChange={(e) => setName(e.target.value)} />
-          </div>
-          <div>
-            <label className="label">ID</label>
-            <input className="input font-mono" value={id} onChange={(e) => setId(e.target.value.replace(/[^A-Za-z0-9_-]/g, ""))} />
-          </div>
+          <Field label="Name">
+            {(fid) => <input id={fid} className="input" value={name} onChange={(e) => setName(e.target.value)} />}
+          </Field>
+          <Field label="ID">
+            {(fid) => (
+              <input id={fid} className="input font-mono" value={id} onChange={(e) => setId(e.target.value.replace(/[^A-Za-z0-9_-]/g, ""))} />
+            )}
+          </Field>
         </div>
         {msg && (
           <p className={`rounded px-3 py-2 text-xs whitespace-pre-wrap ${msg.ok ? "bg-emerald-500/10 text-emerald-300" : "bg-red-500/10 text-red-300"}`}>

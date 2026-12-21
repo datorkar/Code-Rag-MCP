@@ -129,6 +129,12 @@ fn harden_dll_search() {
     }
 }
 
+/// [`init`] off the async runtime: registering GPU providers can take seconds,
+/// so programs start it in the background and work that needs it waits here.
+pub async fn ready() {
+    let _ = tokio::task::spawn_blocking(init).await;
+}
+
 fn state() -> Result<&'static State> {
     STATE
         .get_or_init(|| build_state().map_err(|e| format!("{e:#}")))
@@ -314,6 +320,30 @@ fn set_background(on: bool) {
     }
     #[cfg(not(windows))]
     let _ = on;
+}
+
+/// Stops Windows from going to sleep while alive (the display may still turn
+/// off). No-op elsewhere.
+pub struct KeepAwake {
+    /// Dropping it ends the thread below.
+    _stop: std::sync::mpsc::Sender<()>,
+}
+
+impl KeepAwake {
+    pub fn enter() -> Self {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        // The request belongs to the thread that makes it, so one thread holds it.
+        #[cfg(windows)]
+        std::thread::spawn(move || unsafe {
+            use windows_sys::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED};
+            SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+            let _ = rx.recv();
+            SetThreadExecutionState(ES_CONTINUOUS);
+        });
+        #[cfg(not(windows))]
+        drop(rx);
+        Self { _stop: tx }
+    }
 }
 
 fn is_builtin_ep(ep: &str) -> bool {

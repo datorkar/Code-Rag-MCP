@@ -103,6 +103,56 @@ pub fn walk(cfg: &IndexConfig, cancel: &AtomicBool) -> Result<Vec<WalkedFile>> {
     Ok(out)
 }
 
+/// What an index would contain, shown while its settings are edited.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct Preview {
+    pub files: usize,
+    pub bytes: u64,
+    /// Folders with the most matching files, largest first.
+    pub folders: Vec<PreviewFolder>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PreviewFolder {
+    /// Relative to the root; `.` = files directly in it.
+    pub path: String,
+    pub files: usize,
+    pub bytes: u64,
+}
+
+const PREVIEW_FOLDERS: usize = 6;
+
+/// Count the files an index with these settings would contain (nothing is read).
+pub fn preview(cfg: &IndexConfig, cancel: &AtomicBool) -> Result<Preview> {
+    let files = walk(cfg, cancel)?;
+    // Group below the folders all files share (`Engine/Source`), so the list says something.
+    let mut depth = 1;
+    let mut groups: BTreeMap<String, (usize, u64)>;
+    loop {
+        groups = BTreeMap::new();
+        for f in &files {
+            let dir = f.rel_path.rsplit_once('/').map_or("", |(d, _)| d);
+            let key = dir.split('/').take(depth).collect::<Vec<_>>().join("/");
+            let g = groups.entry(key).or_default();
+            g.0 += 1;
+            g.1 += f.size;
+        }
+        // One group that did not get deeper: all files are in one folder.
+        let deeper = groups.len() == 1 && groups.keys().all(|k| !k.is_empty() && k.split('/').count() == depth);
+        if !deeper || depth >= 12 {
+            break;
+        }
+        depth += 1;
+    }
+    let mut folders: Vec<PreviewFolder> = groups
+        .into_iter()
+        .map(|(p, (files, bytes))| PreviewFolder { path: if p.is_empty() { ".".into() } else { p }, files, bytes })
+        .collect();
+    folders.sort_by(|a, b| b.files.cmp(&a.files).then_with(|| a.path.cmp(&b.path)));
+    folders.truncate(PREVIEW_FOLDERS);
+    Ok(Preview { files: files.len(), bytes: files.iter().map(|f| f.size).sum(), folders })
+}
+
 /// Include folders: paths relative to the root, `/`-separated, case-insensitive;
 /// `*` / `?` match within one folder name, `**` matches any number of folders.
 /// A matching folder includes everything below it.

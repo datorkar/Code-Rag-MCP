@@ -2,13 +2,14 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use rag_core::embedder::{self, ModelSpec};
 use rag_core::{
-    AppConfig, Cancelled, Engine, ExecutionProvider, IndexConfig, IndexInfo, Progress, SaveResult,
-    SyncOptions,
+    AppConfig, Cancelled, Engine, ExecutionProvider, IndexConfig, IndexInfo, Phase, Progress, SaveResult,
+    SearchFilter, SearchOutcome, SyncOptions,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -20,6 +21,68 @@ struct AppState {
     jobs: Mutex<HashMap<String, Arc<AtomicBool>>>,
     /// Result of the last `check_update`, installed by `install_update`.
     pending_update: Mutex<Option<tauri_plugin_updater::Update>>,
+    /// Index builds run one at a time: two would share the GPU and memory.
+    build_slot: Arc<tokio::sync::Semaphore>,
+    /// Running imports, exports and deletions.
+    file_ops: Arc<AtomicUsize>,
+    /// An update is being downloaded or installed; nothing new may start.
+    updating: Arc<AtomicBool>,
+    /// The latest file count for the index dialog; a newer one cancels it.
+    preview: Mutex<Arc<AtomicBool>>,
+    /// The "quit while busy" question is open / was answered with yes.
+    asking_quit: AtomicBool,
+    quitting: AtomicBool,
+}
+
+impl AppState {
+    fn new(engine: Engine) -> Self {
+        Self {
+            engine,
+            jobs: Default::default(),
+            pending_update: Default::default(),
+            build_slot: Arc::new(tokio::sync::Semaphore::new(1)),
+            file_ops: Default::default(),
+            updating: Default::default(),
+            preview: Default::default(),
+            asking_quit: Default::default(),
+            quitting: Default::default(),
+        }
+    }
+
+    /// What would be interrupted by closing the app or installing an update.
+    fn busy(&self) -> Option<&'static str> {
+        if self.jobs.lock().unwrap().keys().any(|k| !is_winml_job(k)) {
+            Some("An index is being built")
+        } else if self.file_ops.load(Ordering::SeqCst) > 0 {
+            Some("An index is being imported, exported or deleted")
+        } else {
+            None
+        }
+    }
+
+    fn check_not_updating(&self) -> CmdResult<()> {
+        if self.updating.load(Ordering::SeqCst) {
+            return Err("an update is being installed; the app restarts in a moment".into());
+        }
+        Ok(())
+    }
+
+    fn file_op(&self) -> CmdResult<FileOp> {
+        // Counted before the check, so an update that starts now sees it.
+        self.file_ops.fetch_add(1, Ordering::SeqCst);
+        let op = FileOp(self.file_ops.clone());
+        self.check_not_updating()?;
+        Ok(op)
+    }
+}
+
+/// Counts a running import / export / deletion while alive.
+struct FileOp(Arc<AtomicUsize>);
+
+impl Drop for FileOp {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 type CmdResult<T> = Result<T, String>;
@@ -82,7 +145,7 @@ struct ClaudeSnippets {
     claude_md: String,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_indexes(state: State<'_, AppState>) -> CmdResult<Vec<IndexInfo>> {
     let mut v = state.engine.list().map_err(err)?;
     // A job started from this window is "indexing" even while it waits on the lock.
@@ -105,7 +168,7 @@ fn list_rerankers() -> Vec<String> {
     embedder::supported_rerankers()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_settings(state: State<'_, AppState>) -> CmdResult<GlobalSettings> {
     let c = state.engine.config().map_err(err)?;
     Ok(settings_of(&c, &state.engine))
@@ -138,7 +201,7 @@ fn settings_of(c: &AppConfig, engine: &Engine) -> GlobalSettings {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn save_settings(state: State<'_, AppState>, settings: GlobalSettings) -> CmdResult<GlobalSettings> {
     embedder::resolve_model(&settings.active_embed_model).map_err(err)?;
     let reranker = settings.reranker_model.clone().filter(|m| !m.trim().is_empty());
@@ -166,7 +229,7 @@ fn save_settings(state: State<'_, AppState>, settings: GlobalSettings) -> CmdRes
     Ok(settings_of(&c, &state.engine))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn save_index(
     state: State<'_, AppState>,
     index: IndexConfig,
@@ -177,6 +240,7 @@ fn save_index(
 
 #[tauri::command]
 async fn delete_index(state: State<'_, AppState>, index_id: String) -> CmdResult<()> {
+    let _op = state.file_op()?;
     if let Some(c) = state.jobs.lock().unwrap().get(&index_id) {
         c.store(true, Ordering::Relaxed);
     }
@@ -197,15 +261,33 @@ fn start_index(
             return Err(format!("index '{index_id}' is already being indexed"));
         }
         jobs.insert(index_id.clone(), cancel.clone());
+        // After the insert, so an update that starts now sees the job.
+        if let Err(e) = state.check_not_updating() {
+            jobs.remove(&index_id);
+            return Err(e);
+        }
     }
     let engine = state.engine.clone();
+    let slot = state.build_slot.clone();
     let emitter = app.clone();
     let progress: rag_core::ProgressFn = Arc::new(move |p: &Progress| {
         let _ = emitter.emit("index-progress", p);
     });
     tauri::async_runtime::spawn(async move {
-        let opts = SyncOptions { force_full, cancel, progress: Some(progress), ..Default::default() };
-        let res = engine.sync(&index_id, opts).await;
+        let res = async {
+            let _turn = wait_turn(&slot, &index_id, &cancel, &progress).await?;
+            let _awake = rag_core::runtime::KeepAwake::enter();
+            let opts = SyncOptions {
+                force_full,
+                cancel: cancel.clone(),
+                progress: Some(progress.clone()),
+                ..Default::default()
+            };
+            let report = engine.sync(&index_id, opts).await?;
+            fetch_reranker(&engine, &index_id, &cancel, &progress).await;
+            anyhow::Ok(report)
+        }
+        .await;
         let ev = match res {
             Ok(r) => FinishedEvent {
                 index_id: index_id.clone(),
@@ -236,12 +318,107 @@ fn start_index(
             jobs.keys().all(|k| is_winml_job(k))
         };
         if idle {
-            // The manager never searches: release model sessions (RAM/VRAM).
+            // Release model sessions (RAM/VRAM); a test search loads what it needs.
             rag_core::embedder::clear_caches();
         }
         let _ = app.emit("index-finished", ev);
     });
     Ok(())
+}
+
+/// Wait until no other index is being built.
+async fn wait_turn(
+    slot: &Arc<tokio::sync::Semaphore>,
+    index_id: &str,
+    cancel: &AtomicBool,
+    progress: &rag_core::ProgressFn,
+) -> anyhow::Result<tokio::sync::OwnedSemaphorePermit> {
+    let mut told = false;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            anyhow::bail!(Cancelled);
+        }
+        if let Ok(p) = slot.clone().try_acquire_owned() {
+            return Ok(p);
+        }
+        if !told {
+            told = true;
+            progress(&Progress {
+                index_id: index_id.to_string(),
+                message: Some("queued: starts when the current build is done".into()),
+                ..Default::default()
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Download the reranker after a build, with progress, instead of during
+/// Claude's first search. The index is fine without it, so errors only log.
+async fn fetch_reranker(engine: &Engine, index_id: &str, cancel: &AtomicBool, progress: &rag_core::ProgressFn) {
+    let Ok(c) = engine.config() else { return };
+    let Some(model) = c.reranker_model.clone() else { return };
+    let mut last = std::time::Instant::now() - Duration::from_secs(1);
+    let res = embedder::ensure_reranker(&model, c.fp16_enabled(), &engine.paths.models_dir(), cancel, &mut |_, done, total| {
+        if last.elapsed() < Duration::from_millis(150) {
+            return;
+        }
+        last = std::time::Instant::now();
+        progress(&Progress {
+            index_id: index_id.to_string(),
+            phase: Phase::DownloadingModel,
+            download_done: done,
+            download_total: total,
+            message: Some(format!("downloading the reranker for searches ({model})")),
+            ..Default::default()
+        });
+    })
+    .await;
+    if let Err(e) = res {
+        tracing::warn!("reranker not downloaded: {e:#}");
+    }
+}
+
+/// Test search from the app: the same results Claude gets.
+#[tauri::command]
+async fn search_index(
+    state: State<'_, AppState>,
+    index_id: String,
+    query: String,
+    limit: usize,
+    path_filter: Option<String>,
+    extensions: Vec<String>,
+) -> CmdResult<SearchOutcome> {
+    let filter = SearchFilter { path_glob: path_filter, extensions };
+    state.engine.search_filtered(&index_id, &query, limit, false, &filter).await.map_err(err)
+}
+
+/// Count the files an index with these settings would contain. `None` when a
+/// newer request replaced this one.
+#[tauri::command]
+async fn preview_index(
+    state: State<'_, AppState>,
+    mut index: IndexConfig,
+) -> CmdResult<Option<rag_core::walker::Preview>> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    std::mem::replace(&mut *state.preview.lock().unwrap(), cancel.clone()).store(true, Ordering::Relaxed);
+    if index.id.trim().is_empty() {
+        index.id = "preview".into();
+    }
+    index.normalize().map_err(err)?;
+    let res = tauri::async_runtime::spawn_blocking(move || rag_core::walker::preview(&index, &cancel))
+        .await
+        .map_err(err)?;
+    match res {
+        Ok(p) => Ok(Some(p)),
+        Err(e) if e.is::<Cancelled>() => Ok(None),
+        Err(e) => Err(err(e)),
+    }
+}
+
+#[tauri::command]
+fn cancel_preview(state: State<'_, AppState>) {
+    state.preview.lock().unwrap().store(true, Ordering::Relaxed);
 }
 
 #[derive(Serialize)]
@@ -429,7 +606,8 @@ fn claude_md(indexes: &[IndexConfig]) -> String {
         "## Local code search (MCP: local-code-rag)\n\n\
          Use the `local-code-rag` MCP tools before grepping large codebases:\n\
          - `list_indexes` – show available indexes\n\
-         - `search_index(index_id, query, limit?)` – hybrid semantic + keyword search, returns snippets with file:line\n\
+         - `search_index(index_id, query, limit?, path_filter?, extensions?)` – hybrid semantic + keyword search, \
+         returns snippets with file:line; `path_filter` is a folder or glob, `extensions` e.g. [\".h\"]\n\
          - `reindex_path(index_id)` – re-sync an index after large changes\n\n\
          Available indexes:\n",
     );
@@ -443,7 +621,7 @@ fn claude_md(indexes: &[IndexConfig]) -> String {
     s
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn claude_snippets(state: State<'_, AppState>) -> CmdResult<ClaudeSnippets> {
     let exe = mcp_exe_path();
     let exe_s = exe.display().to_string();
@@ -490,7 +668,7 @@ fn claude_cmd(args: &[&str]) -> std::io::Result<std::process::Output> {
 }
 
 /// Paste-ready AGENTS.md / CLAUDE.md paragraph for one index.
-#[tauri::command]
+#[tauri::command(async)]
 fn agents_snippet(state: State<'_, AppState>, index_id: String) -> CmdResult<String> {
     let cfg = state.engine.config().map_err(err)?;
     let ix = cfg.index(&index_id).ok_or_else(|| format!("unknown index '{index_id}'"))?;
@@ -504,6 +682,7 @@ async fn export_index(
     path: String,
     label: Option<String>,
 ) -> CmdResult<rag_core::share::ExportReport> {
+    let _op = state.file_op()?;
     rag_core::share::export_index(&state.engine.paths, &index_id, std::path::Path::new(&path), label)
         .await
         .map_err(err)
@@ -525,6 +704,7 @@ async fn import_index(
     index_id: String,
     name: Option<String>,
 ) -> CmdResult<rag_core::share::ImportReport> {
+    let _op = state.file_op()?;
     rag_core::share::import_index(&state.engine.paths, std::path::Path::new(&path), &root_path, &index_id, name)
         .await
         .map_err(err)
@@ -653,8 +833,19 @@ async fn check_update(
 /// run the installer (passive) and restart into the new version.
 #[tauri::command]
 async fn install_update(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
-    if state.jobs.lock().unwrap().keys().any(|k| !is_winml_job(k)) {
-        return Err("an index is being built; install the update when it is done".into());
+    /// Allows new work again unless the app restarts.
+    struct Updating(Arc<AtomicBool>);
+    impl Drop for Updating {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
+    if state.updating.swap(true, Ordering::SeqCst) {
+        return Err("the update is already being installed".into());
+    }
+    let _updating = Updating(state.updating.clone());
+    if let Some(what) = state.busy() {
+        return Err(format!("{what}; install the update when it is done"));
     }
     // Cloned, not taken: a failed download can be retried from the banner.
     let update = state
@@ -728,6 +919,46 @@ fn cleanup_moved_files() {
     }
 }
 
+/// Closing the window would stop a running build: ask first.
+fn on_close_requested(window: &tauri::Window, api: &tauri::CloseRequestApi) {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+    let app = window.app_handle().clone();
+    let state = app.state::<AppState>();
+    let Some(what) = state.busy().filter(|_| !state.quitting.load(Ordering::SeqCst)) else { return };
+    api.prevent_close();
+    if state.asking_quit.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let handle = app.clone();
+    app.dialog()
+        .message(format!("{what}. Quit anyway? A build continues where it stopped with \"Index now\"."))
+        .title("Local Code RAG")
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom("Quit".into(), "Keep running".into()))
+        .show(move |quit| {
+            let state = handle.state::<AppState>();
+            state.asking_quit.store(false, Ordering::SeqCst);
+            if !quit {
+                return;
+            }
+            state.quitting.store(true, Ordering::SeqCst);
+            for c in state.jobs.lock().unwrap().values() {
+                c.store(true, Ordering::Relaxed);
+            }
+            let app = handle.clone();
+            tauri::async_runtime::spawn(async move {
+                // Give the builds a moment to save their progress.
+                for _ in 0..50 {
+                    if app.state::<AppState>().busy().is_none() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                app.exit(0);
+            });
+        });
+}
+
 /// Open a release page of this project in the browser.
 #[tauri::command]
 fn open_release(url: String) -> CmdResult<()> {
@@ -771,15 +1002,33 @@ pub fn run() {
         )
         .try_init();
 
-    if let Err(e) = rag_core::runtime::init() {
-        tracing::error!("ONNX Runtime unavailable: {e:#}");
-    }
+    // Registering GPU providers can take seconds: the window does not wait for it.
+    std::thread::spawn(|| {
+        if let Err(e) = rag_core::runtime::init() {
+            tracing::error!("ONNX Runtime unavailable: {e:#}");
+        }
+    });
     let engine = Engine::new().expect("failed to initialise data directory");
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .manage(AppState { engine, jobs: Mutex::new(HashMap::new()), pending_update: Mutex::new(None) })
+        .manage(AppState::new(engine))
+        .setup(|_| {
+            // Free the models a test search loaded.
+            tauri::async_runtime::spawn(async {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    embedder::unload_if_idle(Duration::from_secs(5 * 60));
+                }
+            });
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                on_close_requested(window, api);
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             list_indexes,
             list_models,
@@ -790,6 +1039,9 @@ pub fn run() {
             delete_index,
             start_index,
             cancel_index,
+            search_index,
+            preview_index,
+            cancel_preview,
             claude_snippets,
             agents_snippet,
             register_claude_mcp,

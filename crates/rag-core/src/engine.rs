@@ -1,7 +1,10 @@
 //! High-level facade shared by the MCP server and the Tauri GUI.
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
 use chrono::Utc;
@@ -14,7 +17,7 @@ use crate::manifest::Manifest;
 use crate::paths::Paths;
 use crate::store::{self, ChunkStore, SearchHit};
 use crate::snippet;
-use crate::sync::{sync_index, SyncOptions, SyncReport, SyncTooLarge};
+use crate::sync::{sync_index, Phase, Progress, SyncOptions, SyncReport, SyncTooLarge};
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -49,6 +52,7 @@ pub struct SaveResult {
 #[derive(Debug, Clone, Serialize)]
 pub struct SearchOutcome {
     pub hits: Vec<SearchHit>,
+    /// A background sync that finished since the previous search.
     pub auto_sync: Option<SyncReport>,
     pub notes: Vec<String>,
 }
@@ -56,15 +60,42 @@ pub struct SearchOutcome {
 #[derive(Debug, Clone)]
 pub struct Engine {
     pub paths: Paths,
+    /// Background syncs started by searches, by index id.
+    auto: Arc<Mutex<HashMap<String, AutoSync>>>,
 }
+
+#[derive(Debug, Default)]
+struct AutoSync {
+    running: bool,
+    /// The running sync is replacing chunks (not just looking for changes).
+    writing: Arc<AtomicBool>,
+    /// Finished, not yet reported to a search.
+    report: Option<SyncReport>,
+    skip: Option<Skip>,
+}
+
+/// Why the next searches do not try again yet: scanning a big tree only to
+/// find that too much changed is not worth repeating on every search.
+#[derive(Debug, Clone)]
+struct Skip {
+    until: Instant,
+    tries: u32,
+    note: String,
+    /// Another build or changed settings end the wait.
+    index: IndexConfig,
+    cap: usize,
+}
+
+/// Indexes older than this show as stale.
+const STALE_HOURS: f64 = 7.0 * 24.0;
 
 impl Engine {
     pub fn new() -> Result<Self> {
-        Ok(Self { paths: Paths::resolve()? })
+        Ok(Self::with_paths(Paths::resolve()?))
     }
 
     pub fn with_paths(paths: Paths) -> Self {
-        Self { paths }
+        Self { paths, auto: Default::default() }
     }
 
     pub fn config(&self) -> Result<AppConfig> {
@@ -90,7 +121,10 @@ impl Engine {
             IndexStatus::Indexing
         } else if ix.last_indexed_at.is_none() {
             IndexStatus::NeverIndexed
-        } else if needs_rebuild || incomplete || (ix.auto_update_cooldown_hours > 0.0 && ix.is_stale(Utc::now())) {
+        } else if needs_rebuild
+            || incomplete
+            || ix.age_hours(Utc::now()).is_some_and(|h| h > STALE_HOURS.max(ix.auto_update_cooldown_hours))
+        {
             IndexStatus::Stale
         } else {
             IndexStatus::Ready
@@ -174,8 +208,83 @@ impl Engine {
         sync_index(&self.paths, id, opts).await
     }
 
-    /// Hybrid search. With `allow_auto_sync`, an incremental sync runs first
-    /// when the index has `auto_update_on_search` and is past its cooldown.
+    /// Start an incremental sync in the background, unless one is running.
+    fn start_auto_sync(&self, ix: &IndexConfig, cap: usize) {
+        let writing = {
+            let mut auto = self.auto.lock().unwrap();
+            let a = auto.entry(ix.id.clone()).or_default();
+            if a.running {
+                return;
+            }
+            a.running = true;
+            a.writing = Arc::default();
+            a.writing.clone()
+        };
+        let (engine, ix) = (self.clone(), ix.clone());
+        tokio::spawn(async move {
+            // Also resets `running` if the sync panics.
+            struct Done(Engine, String);
+            impl Drop for Done {
+                fn drop(&mut self) {
+                    if let Some(a) = self.0.auto.lock().unwrap().get_mut(&self.1) {
+                        a.running = false;
+                    }
+                }
+            }
+            let done = Done(engine, ix.id.clone());
+            let opts = SyncOptions {
+                lock_timeout: Some(Duration::from_secs(10)),
+                max_changed_files: Some(cap),
+                progress: Some(Arc::new(move |p: &Progress| {
+                    if !matches!(p.phase, Phase::Waiting | Phase::Scanning | Phase::Hashing) {
+                        writing.store(true, Ordering::Relaxed);
+                    }
+                })),
+                ..Default::default()
+            };
+            let res = done.0.sync(&ix.id, opts).await;
+            let mut auto = done.0.auto.lock().unwrap();
+            let Some(a) = auto.get_mut(&ix.id) else { return };
+            match res {
+                Ok(r) => {
+                    a.skip = None;
+                    a.report = Some(r);
+                }
+                Err(e) => {
+                    tracing::warn!("background sync of '{}' skipped: {e:#}", ix.id);
+                    let (note, first, max) = if e.is::<SyncTooLarge>() {
+                        let note = format!(
+                            "index not auto-updated: {e}; results may be out of date. \
+                             Ask the user to run \"Index now\" in the Local Code RAG app."
+                        );
+                        (note, 10 * 60, 2 * 3600)
+                    } else {
+                        (format!("last auto-update failed: {e:#}"), 60, 3600)
+                    };
+                    let tries = a.skip.as_ref().map_or(0, |s| s.tries);
+                    let wait = (first << tries.min(8)).min(max);
+                    a.skip = Some(Skip {
+                        until: Instant::now() + Duration::from_secs(wait),
+                        tries: tries + 1,
+                        note,
+                        index: ix,
+                        cap,
+                    });
+                }
+            }
+        });
+    }
+
+    /// Wait until no background sync of this index is running.
+    pub async fn wait_for_auto_sync(&self, id: &str) {
+        while self.auto.lock().unwrap().get(id).is_some_and(|a| a.running) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Hybrid search. With `allow_auto_sync`, a search on an index that has
+    /// `auto_update_on_search` and is past its cooldown starts an incremental
+    /// sync in the background; the results come from the index as it is now.
     pub async fn search(
         &self,
         id: &str,
@@ -200,35 +309,39 @@ impl Engine {
             let ids: Vec<_> = app.indexes.iter().map(|i| i.id.as_str()).collect();
             anyhow!("unknown index '{id}'. Available: {}", ids.join(", "))
         })?;
+        // GPU detection decides which model file is used below.
+        crate::runtime::ready().await;
         let mut notes = Vec::new();
         let mut auto_sync = None;
-
-        if allow_auto_sync && ix.auto_update_on_search && ix.is_stale(Utc::now()) {
-            let opts = SyncOptions {
-                lock_timeout: Some(Duration::ZERO),
-                max_changed_files: Some(app.auto_sync_max_files),
-                ..Default::default()
-            };
-            match self.sync(id, opts).await {
-                Ok(r) => auto_sync = Some(r),
-                Err(e) if e.is::<SyncTooLarge>() => {
-                    notes.push(format!(
-                        "index not auto-updated: {e}; results may be out of date. \
-                         Ask the user to run \"Index now\" in the Local Code RAG app."
-                    ));
-                }
-                Err(e) => {
-                    tracing::warn!("auto-sync of '{id}' skipped: {e:#}");
-                    notes.push(format!("auto-update skipped: {e}"));
-                }
+        let mut want_sync =
+            allow_auto_sync && ix.auto_update_on_search && ix.last_indexed_at.is_some() && ix.is_stale(Utc::now());
+        let (mut syncing, mut writing) = (false, false);
+        if let Some(a) = self.auto.lock().unwrap().get_mut(id) {
+            syncing = a.running;
+            writing = a.running && a.writing.load(Ordering::Relaxed);
+            if allow_auto_sync {
+                auto_sync = a.report.take();
+            }
+            if a.skip.as_ref().is_some_and(|s| s.index != ix || s.cap != app.auto_sync_max_files) {
+                a.skip = None;
+            }
+            if let Some(s) = a.skip.as_ref().filter(|_| allow_auto_sync) {
+                notes.push(s.note.clone());
+                want_sync &= Instant::now() >= s.until;
             }
         }
 
         // Shared lock: wait briefly for a running GUI re-index; LanceDB reads are
         // MVCC-safe, so proceed (with a note) rather than block the LLM forever.
-        let _guard = FileLock::shared(&self.paths.lock_file(id), Some(Duration::from_secs(3))).await?;
+        // Our own background sync changes nothing while it looks for changes.
+        let wait = if syncing && !writing { Duration::ZERO } else { Duration::from_secs(3) };
+        let _guard = FileLock::shared(&self.paths.lock_file(id), Some(wait)).await?;
         if _guard.is_none() {
-            notes.push("index is currently being rebuilt; results may be incomplete".into());
+            if writing {
+                notes.push("changed files are being re-indexed right now; their results may be missing for a moment".into());
+            } else if !syncing {
+                notes.push("index is currently being updated; results may be incomplete".into());
+            }
         }
 
         let conn = store::connect(&self.paths).await?;
@@ -238,6 +351,7 @@ impl Engine {
         // Embed the query with the model the stored vectors came from, not with
         // settings that were changed but not rebuilt yet.
         let state = Manifest::load_state(&self.paths, id);
+        let stored = ix.clone();
         let mut ix = ix;
         if !state.fingerprint.is_empty() && state.fingerprint != ix.fingerprint() {
             ix = ix.as_built(&state.fingerprint).ok_or_else(|| {
@@ -284,11 +398,28 @@ impl Engine {
             }
         }
         // Overlapping / adjacent excerpts of one file become one result.
-        let hits = merge_adjacent(hits, std::path::Path::new(&ix.root_path), limit);
-        let hits = hits
-            .into_iter()
-            .map(|h| snippet::trim_hit(h, query, app.snippet_max_lines))
-            .collect();
+        let hits = {
+            let (root, query) = (ix.root_path.clone(), query.to_string());
+            tokio::task::spawn_blocking(move || {
+                merge_adjacent(hits, Path::new(&root), limit)
+                    .into_iter()
+                    .map(|h| snippet::trim_hit(h, &query, app.snippet_max_lines))
+                    .collect()
+            })
+            .await?
+        };
+        // Started last: the sync needs the lock this search holds.
+        drop(_guard);
+        if want_sync {
+            if let Some(h) = stored.age_hours(Utc::now()).filter(|h| *h >= 1.0 && notes.is_empty()) {
+                let age = if h < 48.0 { format!("{h:.0} hours") } else { format!("{:.0} days", h / 24.0) };
+                notes.push(format!(
+                    "the index was last synced {age} ago; changed files are being looked for in the background now. \
+                     Search again in a minute if recent edits are missing"
+                ));
+            }
+            self.start_auto_sync(&stored, app.auto_sync_max_files);
+        }
         Ok(SearchOutcome { hits, auto_sync, notes })
     }
 
@@ -391,35 +522,78 @@ impl SearchFilter {
     }
 }
 
+/// Source files read while preparing results.
+#[derive(Default)]
+struct SourceLines(HashMap<String, Option<Vec<String>>>);
+
+impl SourceLines {
+    fn get(&mut self, root: &Path, rel: &str) -> Option<&Vec<String>> {
+        self.0
+            .entry(rel.to_string())
+            .or_insert_with(|| {
+                std::fs::read(root.join(rel))
+                    .ok()
+                    .map(|b| String::from_utf8_lossy(&b).lines().map(str::to_string).collect())
+            })
+            .as_ref()
+    }
+}
+
+/// Compare a hit with the file as it is now. Code that only moved gets its new
+/// line numbers; code that is gone or edited is marked `outdated`.
+fn locate(h: &mut SearchHit, lines: Option<&Vec<String>>) {
+    let Some(lines) = lines else {
+        h.outdated = true;
+        return;
+    };
+    let text = h.text.replace('\r', "");
+    let text = text.trim();
+    let (a, b) = (h.start_line as usize, h.end_line as usize);
+    if a >= 1 && a <= b && b <= lines.len() && lines[a - 1..b].join("\n").contains(text) {
+        return;
+    }
+    // Several identical copies: take the one closest to the old position.
+    let all = lines.join("\n");
+    let mut line = 1;
+    let mut pos = 0;
+    let found = all
+        .match_indices(text)
+        .map(|(i, _)| {
+            line += all[pos..i].matches('\n').count();
+            pos = i;
+            line
+        })
+        .min_by_key(|l| l.abs_diff(a));
+    match found {
+        Some(l) if !text.is_empty() => {
+            h.start_line = l as u32;
+            h.end_line = (l + text.matches('\n').count()) as u32;
+        }
+        _ => h.outdated = true,
+    }
+}
+
 /// Merge hits whose line ranges overlap or touch within one file, keeping
-/// rank order (a merged hit takes the better rank and score). The merged
-/// text is re-read from disk; if the file can't be read, hits stay separate.
-fn merge_adjacent(hits: Vec<SearchHit>, root: &std::path::Path, limit: usize) -> Vec<SearchHit> {
+/// rank order (a merged hit takes the better rank and score). The merged text
+/// is read from disk, so hits from files edited since indexing stay separate.
+fn merge_adjacent(hits: Vec<SearchHit>, root: &Path, limit: usize) -> Vec<SearchHit> {
     let mut out: Vec<SearchHit> = Vec::new();
-    let mut files: HashMap<String, Option<Vec<String>>> = HashMap::new();
-    for h in hits {
-        let target = out
-            .iter()
-            .position(|k| k.path == h.path && h.start_line <= k.end_line + 1 && h.end_line + 1 >= k.start_line);
-        if let Some(t) = target {
-            let lines = files
-                .entry(h.path.clone())
-                .or_insert_with(|| {
-                    std::fs::read(root.join(&h.path))
-                        .ok()
-                        .map(|b| String::from_utf8_lossy(&b).lines().map(str::to_string).collect())
-                })
-                .as_ref();
-            if let Some(lines) = lines {
-                let k = &mut out[t];
-                let (a, b) = (k.start_line.min(h.start_line), k.end_line.max(h.end_line));
-                if (b as usize) <= lines.len() && a >= 1 {
-                    k.start_line = a;
-                    k.end_line = b;
-                    k.text = lines[a as usize - 1..b as usize].join("\n");
-                    continue;
-                }
-            }
+    let mut files = SourceLines::default();
+    for mut h in hits {
+        let lines = files.get(root, &h.path);
+        locate(&mut h, lines);
+        let target = out.iter_mut().find(|k| {
+            k.path == h.path
+                && !k.outdated
+                && !h.outdated
+                && h.start_line <= k.end_line + 1
+                && h.end_line + 1 >= k.start_line
+        });
+        if let (Some(k), Some(lines)) = (target, lines) {
+            k.start_line = k.start_line.min(h.start_line);
+            k.end_line = k.end_line.max(h.end_line);
+            k.text = lines[k.start_line as usize - 1..k.end_line as usize].join("\n");
+            continue;
         }
         if out.len() < limit {
             out.push(h);
@@ -463,6 +637,7 @@ mod search_tests {
             text: String::new(),
             context: String::new(),
             chunk_lines: None,
+            outdated: false,
         };
         let hits = vec![hit("a.cpp", 10, 15, 0.9), hit("b.cpp", 1, 5, 0.8), hit("a.cpp", 14, 20, 0.7), hit("a.cpp", 25, 28, 0.6)];
         let out = merge_adjacent(hits, dir.path(), 5);
@@ -470,5 +645,35 @@ mod search_tests {
         assert_eq!((out[0].start_line, out[0].end_line), (10, 20));
         assert!(out[0].text.starts_with("line 10") && out[0].text.ends_with("line 20"));
         assert_eq!(out[2].start_line, 25);
+    }
+
+    #[test]
+    fn edited_files_keep_hits_apart_and_moved_code_is_found() {
+        let dir = tempfile::tempdir().unwrap();
+        // Two lines were inserted at the top since indexing; line 5 was edited.
+        std::fs::write(dir.path().join("a.cpp"), "new\r\nnew\r\none\r\ntwo\r\nthree\r\nfour\r\nEDITED\r\n").unwrap();
+        let hit = |p: &str, a: u32, b: u32, t: &str| SearchHit {
+            path: p.into(),
+            start_line: a,
+            end_line: b,
+            score: 1.0,
+            text: t.into(),
+            context: String::new(),
+            chunk_lines: None,
+            outdated: false,
+        };
+        let out = merge_adjacent(
+            vec![hit("a.cpp", 1, 2, "one\r\ntwo"), hit("a.cpp", 3, 5, "three\r\nfour\r\nfive"), hit("gone.cpp", 1, 1, "x")],
+            dir.path(),
+            5,
+        );
+        assert_eq!(out.len(), 3);
+        assert_eq!((out[0].start_line, out[0].end_line, out[0].outdated), (3, 4, false));
+        assert!(out[1].outdated && out[1].text.contains("five"), "stored text is kept");
+        assert!(out[2].outdated);
+        // Both moved: merged at the new position.
+        let out = merge_adjacent(vec![hit("a.cpp", 1, 2, "one\ntwo"), hit("a.cpp", 3, 4, "three\nfour")], dir.path(), 5);
+        assert_eq!((out.len(), out[0].start_line, out[0].end_line), (1, 3, 6));
+        assert_eq!(out[0].text, "one\ntwo\nthree\nfour");
     }
 }

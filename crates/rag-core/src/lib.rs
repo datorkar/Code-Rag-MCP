@@ -7,6 +7,7 @@ pub mod boilerplate;
 pub mod batching;
 pub mod chunker;
 pub mod config;
+pub mod download;
 pub mod embedder;
 pub mod hardware;
 pub mod engine;

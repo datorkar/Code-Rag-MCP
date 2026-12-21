@@ -79,13 +79,17 @@ async fn index_search_and_incremental_sync() {
     let r = engine.sync("test", SyncOptions::default()).await.unwrap();
     assert_eq!(r.chunks_embedded, 0);
 
-    // Modify + delete; auto-sync on search picks it up (cooldown 0).
+    // Modify + delete; a search starts a background sync that picks it up (cooldown 0).
     std::fs::remove_file(s.join("Source/Player/Inventory.cpp")).unwrap();
     std::fs::write(
         s.join("Source/Player/HealthComponent.cpp"),
         "void UHealthComponent::Regenerate(float DeltaTime)\n{\n    Health += RegenRate * DeltaTime;\n}\n",
     )
     .unwrap();
+    let out = engine.search("test", "health regeneration over time", 5, true).await.unwrap();
+    assert!(out.auto_sync.is_none(), "answered from the index as it was");
+    assert!(out.hits.iter().all(|h| h.outdated), "changed / deleted files are flagged: {:?}", out.hits);
+    engine.wait_for_auto_sync("test").await;
     let out = engine.search("test", "health regeneration over time", 5, true).await.unwrap();
     let r = out.auto_sync.expect("auto sync ran");
     assert_eq!((r.files_modified, r.files_removed), (1, 1));
@@ -97,9 +101,14 @@ async fn index_search_and_incremental_sync() {
     assert!(cfg.reranker_model.is_some(), "reranker on by default");
 
     // Capped auto-sync: over the limit -> no sync, a note, stale-but-valid results.
+    engine.wait_for_auto_sync("test").await;
     engine.update_settings(|c| c.auto_sync_max_files = 0).unwrap();
     std::fs::write(s.join("Source/Player/New.cpp"), "void UNew::Spawn() {}\n").unwrap();
+    engine.search("test", "regenerate health", 5, true).await.unwrap();
+    engine.wait_for_auto_sync("test").await;
+    let t = std::time::Instant::now();
     let out = engine.search("test", "regenerate health", 5, true).await.unwrap();
+    assert!(t.elapsed().as_secs() < 3, "no waiting for a sync that is backed off");
     assert!(out.auto_sync.is_none());
     assert!(out.notes.iter().any(|n| n.contains("not auto-updated")), "{:?}", out.notes);
     assert!(!out.hits.is_empty());
@@ -254,6 +263,16 @@ async fn export_import_roundtrip() {
     let meta = share::inspect(&out).unwrap();
     assert_eq!(meta.label.as_deref(), Some("test source v1"));
     assert!(meta.index.root_path.is_empty());
+
+    // A damaged export fails without leaving a table or manifest behind.
+    let raw = zstd::decode_all(std::fs::File::open(&out).unwrap()).unwrap();
+    let cut = data_a.path().join("cut.lcrag");
+    std::fs::write(&cut, zstd::encode_all(&raw[..raw.len() - 1500], 3).unwrap()).unwrap();
+    assert!(share::inspect(&cut).is_ok(), "only the chunk data is damaged");
+    assert!(share::import_index(&b.paths, &cut, &src_b.path().to_string_lossy(), "shared", None).await.is_err());
+    let conn = rag_core::store::connect(&b.paths).await.unwrap();
+    assert!(rag_core::store::ChunkStore::open(&conn, "shared").await.unwrap().is_none(), "table removed");
+    assert!(b.config().unwrap().indexes.is_empty());
 
     // Importer's copy differs: one file edited, one deleted.
     std::fs::write(src_b.path().join("Stamina.cpp"), "void UStamina::Regen(float Dt)\n{\n    Stamina += RegenRate * Dt;\n}\n").unwrap();
@@ -425,7 +444,7 @@ async fn quality_features() {
 
 // --- regressions fixed in 0.1.5 -----------------------------------------------
 
-use rag_core::{lock::FileLock, manifest::{FileEntry, Manifest}, store, IndexStatus, SearchFilter};
+use rag_core::{lock::FileLock, manifest::{FileEntry, Manifest}, store, ExecutionProvider, IndexStatus, ModelVariant, SearchFilter};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -622,4 +641,68 @@ async fn small_syncs_are_compacted_and_pruned() {
     assert_eq!(st.count().await.unwrap(), 400);
     let out = engine.search("a", "Edited39", 3, false).await.unwrap();
     assert_eq!(out.hits[0].path, "F39.cpp");
+}
+
+/// The file count shown while an index is being set up.
+#[test]
+fn preview_counts_matching_files() {
+    let src = tempfile::tempdir().unwrap();
+    for f in ["Engine/Source/Runtime/A.cpp", "Engine/Source/Runtime/B.cpp", "Engine/Source/Editor/C.cpp", "Engine/Source/Intermediate/D.cpp", "Engine/Source/R.txt"] {
+        let p = src.path().join(f);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, "x").unwrap();
+    }
+    let mut ix = IndexConfig {
+        root_path: src.path().to_string_lossy().into(),
+        allowed_extensions: vec![".cpp".into()],
+        ignore_dirs: vec!["Intermediate".into()],
+        ..Default::default()
+    };
+    let go = std::sync::atomic::AtomicBool::new(false);
+    let p = rag_core::walker::preview(&ix, &go).unwrap();
+    assert_eq!((p.files, p.bytes), (3, 3));
+    let folders: Vec<_> = p.folders.iter().map(|f| (f.path.as_str(), f.files)).collect();
+    assert_eq!(folders, [("Engine/Source/Runtime", 2), ("Engine/Source/Editor", 1)]);
+    // All files in one folder; no files at all.
+    ix.include_dirs = vec!["Engine/Source/Editor".into()];
+    assert_eq!(rag_core::walker::preview(&ix, &go).unwrap().folders[0].path, "Engine/Source/Editor");
+    ix.allowed_extensions = vec![".rs".into()];
+    let p = rag_core::walker::preview(&ix, &go).unwrap();
+    assert!(p.files == 0 && p.folders.is_empty());
+    let stop = std::sync::atomic::AtomicBool::new(true);
+    assert!(rag_core::walker::preview(&ix, &stop).unwrap_err().is::<rag_core::Cancelled>());
+}
+
+/// Parallel first uses share one loaded model.
+#[test]
+#[ignore]
+fn parallel_loads_share_one_model() {
+    use rag_core::embedder;
+    let (_d, _s, engine) = fixture("a", 0);
+    let dir = engine.paths.models_dir();
+    let load = || embedder::cached(SMALL, ExecutionProvider::Cpu, &dir, 384, ModelVariant::Fp32, Some(3)).unwrap();
+    let all: Vec<_> = std::thread::scope(|s| {
+        let h: Vec<_> = (0..4).map(|_| s.spawn(load)).collect();
+        h.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    assert!(all.windows(2).all(|w| Arc::ptr_eq(&w[0], &w[1])));
+}
+
+/// Downloads report bytes, can be left by one waiter and joined by another.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn model_download_reports_progress() {
+    use rag_core::embedder::ensure_model;
+    let dir = tempfile::tempdir().unwrap();
+    let (go, stop) = (std::sync::atomic::AtomicBool::new(false), std::sync::atomic::AtomicBool::new(false));
+    let left = ensure_model(SMALL, ModelVariant::Fp32, dir.path(), &stop, &mut |_, _, _| {
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    })
+    .await;
+    assert!(left.unwrap_err().is::<rag_core::Cancelled>());
+    let mut last = (0, 0);
+    ensure_model(SMALL, ModelVariant::Fp32, dir.path(), &go, &mut |_, done, total| last = (done, total)).await.unwrap();
+    assert!(last.1 > 50_000_000 && last.0 == last.1, "{last:?}");
+    // Cached now: nothing is reported.
+    ensure_model(SMALL, ModelVariant::Fp32, dir.path(), &go, &mut |_, _, _| panic!("already there")).await.unwrap();
 }

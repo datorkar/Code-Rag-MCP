@@ -17,7 +17,10 @@ pub fn agents_md_snippet(index: &IndexConfig, others: &[IndexConfig]) -> String 
          Before grepping or reading files broadly, call `search_index(index_id=\"{id}\", query=\"...\")` with exact \
          identifiers (class, function or variable names) and/or a short description of the behaviour you need; it \
          returns ranked `path:start-end` excerpts with paths relative to `{root}`, so open those files for full context. \
-         Results are kept in sync automatically for small edits; after large changes (branch switches, big merges) \
+         When you know where to look, narrow the search with `path_filter` (a folder such as \"Source/MyModule\" or a glob \
+         such as \"**/*Movement*\") and/or `extensions` (e.g. [\".h\"] for declarations only). \
+         Searches answer from the index right away and pick up edited files in the background, so code written in the \
+         last few minutes may be missing: read those files directly. After large changes (branch switches, big merges) \
          call `reindex_path(index_id=\"{id}\")`.",
         root = index.root_path,
     );

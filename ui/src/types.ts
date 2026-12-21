@@ -102,6 +102,7 @@ export type Phase =
   | "hashing"
   | "deleting"
   | "chunking"
+  | "downloading_model"
   | "loading_model"
   | "embedding"
   | "building_index"
@@ -124,7 +125,32 @@ export interface Progress {
   files_to_chunk: number;
   index_step: number;
   index_steps: number;
+  /** Model download in bytes; total is 0 until known. */
+  download_done: number;
+  download_total: number;
   message: string | null;
+}
+
+export interface SearchHit {
+  path: string;
+  start_line: number;
+  end_line: number;
+  score: number;
+  text: string;
+  context?: string;
+  /** The file no longer contains this text. */
+  outdated?: boolean;
+}
+
+export interface SearchOutcome {
+  hits: SearchHit[];
+  notes: string[];
+}
+
+export interface IndexPreview {
+  files: number;
+  bytes: number;
+  folders: { path: string; files: number; bytes: number }[];
 }
 
 export interface FinishedEvent {

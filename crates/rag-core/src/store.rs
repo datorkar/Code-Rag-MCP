@@ -58,6 +58,9 @@ pub struct SearchHit {
     /// Full line range of the stored chunk when `text` was trimmed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chunk_lines: Option<(u32, u32)>,
+    /// The file changed since it was indexed and no longer contains this text.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub outdated: bool,
 }
 
 pub async fn connect(paths: &Paths) -> Result<Connection> {
@@ -392,6 +395,7 @@ impl ChunkStore {
                     text: text.value(i).to_string(),
                     context: context.value(i).to_string(),
                     chunk_lines: None,
+                    outdated: false,
                 });
             }
         }

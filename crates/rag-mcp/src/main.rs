@@ -66,6 +66,7 @@ impl RagServer {
     }
 
     #[tool(
+        annotations(title = "List code indexes", read_only_hint = true, open_world_hint = false),
         description = "List all locally indexed codebases (id, name, root path, embedding model, chunk count, last update, status). Call this first to discover valid index_id values for search_index."
     )]
     async fn list_indexes(&self) -> String {
@@ -114,7 +115,8 @@ impl RagServer {
     }
 
     #[tool(
-        description = "Semantic + keyword (hybrid BM25/vector, cross-encoder reranked) search over a local code index. Returns the most relevant code excerpts with file paths and line ranges; open the file for surrounding context. Use precise identifiers (class/function names) and/or a natural-language description of the behaviour you are looking for. Narrow with path_filter (e.g. \"Runtime/Engine/**\") or extensions (e.g. [\".h\"]) when you know where to look. Each result shows its enclosing class/function. Small on-disk changes are synced automatically before searching; large ones are reported in a note."
+        annotations(title = "Search code", read_only_hint = true, open_world_hint = false),
+        description = "Semantic + keyword (hybrid BM25/vector, cross-encoder reranked) search over a local code index. Returns the most relevant code excerpts with file paths and line ranges; open the file for surrounding context. Use precise identifiers (class/function names) and/or a natural-language description of the behaviour you are looking for. Narrow with path_filter (e.g. \"Runtime/Engine/**\") or extensions (e.g. [\".h\"]) when you know where to look. Each result shows its enclosing class/function. Results come from the index right away; changed files are picked up in the background, so very recent edits may be missing (a note says so when the index is old or too much changed)."
     )]
     async fn search_index(&self, Parameters(args): Parameters<SearchArgs>) -> String {
         let limit = args.limit.unwrap_or(6);
@@ -138,7 +140,7 @@ impl RagServer {
             if r.files_added + r.files_modified + r.files_removed > 0 {
                 let _ = writeln!(
                     out,
-                    "(auto-updated index: +{} ~{} -{} files)\n",
+                    "(index updated in the background since the last search: +{} ~{} -{} files)\n",
                     r.files_added, r.files_modified, r.files_removed
                 );
             }
@@ -161,10 +163,11 @@ impl RagServer {
                 .chunk_lines
                 .map(|(a, b)| format!(", excerpt of chunk {a}-{b}"))
                 .unwrap_or_default();
+            let outdated = if h.outdated { ", file changed since indexing: open it for the current code" } else { "" };
             let scope = if h.context.is_empty() { String::new() } else { format!("In: `{}`\n", h.context) };
             let _ = writeln!(
                 out,
-                "### {}. {}:{}-{}  (score {:.3}{trimmed})\n{scope}```{}\n{}\n```\n",
+                "### {}. {}:{}-{}  (score {:.3}{trimmed}{outdated})\n{scope}```{}\n{}\n```\n",
                 n + 1,
                 h.path,
                 h.start_line,
@@ -178,6 +181,13 @@ impl RagServer {
     }
 
     #[tool(
+        annotations(
+            title = "Update code index",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        ),
         description = "Re-synchronise a local code index with the files on disk (incremental: only new/modified/deleted files are processed). Large updates can take several minutes. First builds and full rebuilds are refused here: ask the user to run them in the Local Code RAG app."
     )]
     async fn reindex_path(&self, Parameters(args): Parameters<ReindexArgs>) -> String {
@@ -230,10 +240,13 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     // Load ONNX Runtime (Windows ML on Windows) and register installed GPU/NPU
-    // providers. A failure is reported by the tools instead of killing the server.
-    if let Err(e) = rag_core::runtime::init() {
-        tracing::error!("ONNX Runtime unavailable: {e:#}");
-    }
+    // providers. This can take seconds, so it runs in the background and the first
+    // search waits for it. A failure is reported by the tools.
+    std::thread::spawn(|| {
+        if let Err(e) = rag_core::runtime::init() {
+            tracing::error!("ONNX Runtime unavailable: {e:#}");
+        }
+    });
     let engine = Engine::new()?;
     // Free model RAM/VRAM when Claude has not searched for a while; the next
     // search reloads it (a few seconds).

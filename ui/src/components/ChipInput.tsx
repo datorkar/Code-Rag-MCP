@@ -1,6 +1,10 @@
-import { useState, type KeyboardEvent } from "react";
+import { useState, type KeyboardEvent, type ReactNode } from "react";
 
 interface Props {
+  /** Id of the text input (for its label). */
+  id?: string;
+  /** Shown next to the input. */
+  action?: ReactNode;
   values: string[];
   onChange: (v: string[]) => void;
   placeholder?: string;
@@ -10,7 +14,7 @@ interface Props {
   splitOnSpace?: boolean;
 }
 
-export function ChipInput({ values, onChange, placeholder, presets, normalize = (s) => s, splitOnSpace = true }: Props) {
+export function ChipInput({ id, action, values, onChange, placeholder, presets, normalize = (s) => s, splitOnSpace = true }: Props) {
   const [draft, setDraft] = useState("");
 
   const add = (raw: string) => {
@@ -34,7 +38,8 @@ export function ChipInput({ values, onChange, placeholder, presets, normalize = 
 
   return (
     <div>
-      <div className="flex min-h-9 flex-wrap items-center gap-1 rounded-md border border-zinc-700 bg-zinc-900 px-1.5 py-1 focus-within:border-indigo-500">
+      <div className="flex items-start gap-2">
+      <div className="flex min-h-9 flex-1 flex-wrap items-center gap-1 rounded-md border border-zinc-700 bg-zinc-900 px-1.5 py-1 focus-within:border-indigo-500">
         {values.map((v) => (
           <span
             key={v}
@@ -52,6 +57,7 @@ export function ChipInput({ values, onChange, placeholder, presets, normalize = 
           </span>
         ))}
         <input
+          id={id}
           className="min-w-24 flex-1 bg-transparent px-1 text-sm outline-none placeholder:text-zinc-600"
           value={draft}
           placeholder={values.length ? "" : placeholder}
@@ -59,6 +65,8 @@ export function ChipInput({ values, onChange, placeholder, presets, normalize = 
           onKeyDown={onKey}
           onBlur={() => draft && add(draft)}
         />
+      </div>
+      {action}
       </div>
       {presets && (
         <div className="mt-1.5 flex flex-wrap gap-1">

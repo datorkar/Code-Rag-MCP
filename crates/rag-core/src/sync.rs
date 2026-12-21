@@ -19,14 +19,16 @@ use crate::paths::Paths;
 use crate::store::{self, ChunkStore};
 use crate::{walker, Cancelled};
 
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
+    #[default]
     Waiting,
     Scanning,
     Hashing,
     Deleting,
     Chunking,
+    DownloadingModel,
     LoadingModel,
     Embedding,
     BuildingIndex,
@@ -35,7 +37,7 @@ pub enum Phase {
     Error,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Default)]
 pub struct Progress {
     pub index_id: String,
     pub phase: Phase,
@@ -55,6 +57,9 @@ pub struct Progress {
     /// Index phase: completed steps / total steps (0/0 outside that phase).
     pub index_step: usize,
     pub index_steps: usize,
+    /// Model download: bytes so far / total (0 = unknown).
+    pub download_done: u64,
+    pub download_total: u64,
     pub message: Option<String>,
 }
 
@@ -204,20 +209,7 @@ pub async fn sync_index(paths: &Paths, index_id: &str, opts: SyncOptions) -> Res
     let mut rep = Reporter {
         p: Progress {
             index_id: index_id.to_string(),
-            phase: Phase::Waiting,
-            files_scanned: 0,
-            files_total: 0,
-            files_changed: 0,
-            chunks_embedded: 0,
-            chunks_total: 0,
-            chunks_per_sec: 0.0,
-            elapsed_secs: 0.0,
-            eta_secs: None,
-            files_chunked: 0,
-            files_to_chunk: 0,
-            index_step: 0,
-            index_steps: 0,
-            message: None,
+            ..Default::default()
         },
         start: Instant::now(),
         embed_start: None,
@@ -226,6 +218,8 @@ pub async fn sync_index(paths: &Paths, index_id: &str, opts: SyncOptions) -> Res
         cb: opts.progress.clone(),
         last_emit: Instant::now(),
     };
+    // GPU detection decides thread counts and batch sizes below.
+    crate::runtime::ready().await;
     let _priority = (AppConfig::load(paths).map(|c| c.resource_mode != crate::config::ResourceMode::Max).unwrap_or(true))
         .then(crate::runtime::BackgroundPriority::enter);
     let result = sync_inner(paths, index_id, &opts, &mut rep).await;
@@ -308,17 +302,7 @@ async fn sync_inner(
                             phase: Phase::Hashing,
                             files_scanned: n,
                             files_total: total,
-                            files_changed: 0,
-                            chunks_embedded: 0,
-                            chunks_total: 0,
-                            chunks_per_sec: 0.0,
-                            elapsed_secs: 0.0,
-                            eta_secs: None,
-                            files_chunked: 0,
-                            files_to_chunk: 0,
-                            index_step: 0,
-                            index_steps: 0,
-                            message: None,
+                            ..Default::default()
                         });
                     }
                 }
@@ -548,9 +532,15 @@ async fn sync_inner(
         let mut manifest = std::mem::take(&mut manifest);
         tokio::spawn(async move {
             let mut write_secs = 0.0;
+            // Saving a large manifest after every batch costs more than the
+            // batch itself. What a crash loses in between is indexed again.
+            let mut saved = Instant::now();
             while let Some(b) = rx.recv().await {
                 let t = Instant::now();
-                store.add(&b.chunks, &b.hashes, b.vecs, dim).await?;
+                if let Err(e) = store.add(&b.chunks, &b.hashes, b.vecs, dim).await {
+                    let _ = manifest.save(&paths, &id);
+                    return Err(e);
+                }
                 for c in &b.chunks {
                     let n = remaining.get_mut(&c.rel_path).expect("tracked");
                     *n -= 1;
@@ -560,13 +550,18 @@ async fn sync_inner(
                         }
                     }
                 }
-                manifest.save(&paths, &id)?;
+                if saved.elapsed() >= MANIFEST_SAVE_INTERVAL {
+                    manifest.save(&paths, &id)?;
+                    saved = Instant::now();
+                }
                 write_secs += t.elapsed().as_secs_f64();
             }
+            manifest.save(&paths, &id)?;
             anyhow::Ok((manifest, write_secs))
         })
     };
     const FLUSH_ROWS: usize = 2048;
+    const MANIFEST_SAVE_INTERVAL: Duration = Duration::from_secs(10);
     let mut pending = WriteBatch::default();
 
     // Errors are collected, not returned: the writer must finish before the
@@ -595,6 +590,15 @@ async fn sync_inner(
 
         let mut cancelled = false;
         if !unique.is_empty() {
+            embedder::ensure_model(&cfg.embed_model, cfg.model_variant(&app), &paths.models_dir(), &cancel, &mut |_, done, total| {
+                (rep.p.download_done, rep.p.download_total) = (done, total);
+                if rep.p.phase == Phase::DownloadingModel {
+                    rep.emit(false);
+                } else {
+                    rep.phase(Phase::DownloadingModel, format!("downloading {}", spec.id));
+                }
+            })
+            .await?;
             let t_model = Instant::now();
             rep.phase(Phase::LoadingModel, format!("loading {}", spec.id));
             let gpu = !matches!(app.execution_provider, crate::ExecutionProvider::Cpu) && crate::runtime::gpu_available();

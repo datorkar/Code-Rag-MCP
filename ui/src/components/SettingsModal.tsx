@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
 import type { ExecutionProvider, GlobalSettings, ModelSpec, UpdateInfo } from "../types";
-import { Modal } from "./Modal";
+import { Choice, Field, Modal } from "./Modal";
 
 export function SettingsModal({
   initial,
@@ -53,6 +53,7 @@ export function SettingsModal({
     <Modal
       title="Settings"
       onClose={onClose}
+      dirty={JSON.stringify(s) !== JSON.stringify(initial)}
       footer={
         <>
           <button className="btn-ghost" onClick={onClose}>
@@ -68,9 +69,10 @@ export function SettingsModal({
       }
     >
       <div className="space-y-4">
-        <div>
-          <label className="label">Default model for new indexes</label>
+        <Field label="Default model for new indexes">
+          {(id) => (
           <select
+            id={id}
             className="input"
             value={s.active_embed_model}
             onChange={(e) => setS({ ...s, active_embed_model: e.target.value })}
@@ -81,30 +83,25 @@ export function SettingsModal({
               </option>
             ))}
           </select>
-        </div>
+          )}
+        </Field>
         <div>
-          <label className="label">Execution provider</label>
-          <div className="flex gap-1">
-            {providers.map((p) => (
-              <button
-                key={p}
-                className={`btn flex-1 justify-center ${s.execution_provider === p ? "bg-indigo-600 text-white" : "bg-zinc-800 text-zinc-300 hover:bg-zinc-700"}`}
-                onClick={() => setS({ ...s, execution_provider: p })}
-              >
-                {p.toUpperCase()}
-              </button>
-            ))}
-          </div>
+          <Choice
+            label="Execution provider"
+            value={s.execution_provider}
+            options={providers.map((p) => [p, p.toUpperCase()] as const)}
+            onChange={(p) => setS({ ...s, execution_provider: p })}
+          />
           <p className="mt-1 text-xs text-zinc-500">
             GPU support compiled into this build: {s.gpu_features.length ? s.gpu_features.join(", ") : "none (CPU only)"}.
             Unavailable providers fall back to CPU.
           </p>
         </div>
         <div>
-          <label className="label">Embedding batches</label>
+          <div className="label">Embedding batches</div>
           <div className="grid grid-cols-2 gap-3">
-            <div>
-              <div className="mb-1 text-xs text-zinc-500">Token budget per batch</div>
+            <label>
+              <div className="mb-1 text-xs text-zinc-500">Token budget (all parallel batches together)</div>
               <input
                 type="number"
                 className="input"
@@ -113,8 +110,8 @@ export function SettingsModal({
                 value={s.embed_token_budget}
                 onChange={(e) => setS({ ...s, embed_token_budget: Number(e.target.value) })}
               />
-            </div>
-            <div>
+            </label>
+            <label>
               <div className="mb-1 text-xs text-zinc-500">Max chunks per batch</div>
               <input
                 type="number"
@@ -124,32 +121,26 @@ export function SettingsModal({
                 value={s.embed_batch_size}
                 onChange={(e) => setS({ ...s, embed_batch_size: Number(e.target.value) })}
               />
-            </div>
+            </label>
           </div>
           <p className="mt-1 text-xs text-zinc-500">
-            0 = auto (32k tokens on GPU, 8k on CPU, no chunk cap). Batches shrink automatically if the GPU runs out of
+            0 = auto (65,536 tokens on a discrete GPU, 8,192 otherwise, no chunk cap). Batches shrink automatically if the GPU runs out of
             memory.
           </p>
         </div>
         <div>
-          <label className="label">Resource use while indexing</label>
-          <div className="flex gap-1">
-            {(
+          <Choice
+            label="Resource use while indexing"
+            value={s.resource_mode}
+            options={
               [
                 ["auto", "Auto"],
                 ["low", "Low (laptop)"],
                 ["max", "Max"],
               ] as const
-            ).map(([v, label]) => (
-              <button
-                key={v}
-                className={`btn flex-1 justify-center ${s.resource_mode === v ? "bg-indigo-600 text-white" : "bg-zinc-800 text-zinc-300 hover:bg-zinc-700"}`}
-                onClick={() => setS({ ...s, resource_mode: v })}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
+            }
+            onChange={(v) => setS({ ...s, resource_mode: v })}
+          />
           <p className="mt-1 text-xs text-zinc-500">
             {
               {
@@ -177,8 +168,10 @@ export function SettingsModal({
           </p>
         </div>
         <div className="border-t border-zinc-800 pt-4">
-          <label className="label">Reranker (cross-encoder)</label>
+          <Field label="Reranker (cross-encoder)">
+          {(id) => (
           <select
+            id={id}
             className="input"
             value={s.reranker_model ?? ""}
             onChange={(e) => setS({ ...s, reranker_model: e.target.value || null })}
@@ -190,24 +183,22 @@ export function SettingsModal({
               </option>
             ))}
           </select>
-          <div className="mt-2 flex items-center gap-2 text-xs text-zinc-400">
+          )}
+          </Field>
+          <label className="mt-2 flex items-center gap-2 text-xs text-zinc-400">
             Re-score the top
             <input type="number" className="input w-20" min={5} max={200} value={s.rerank_candidates} onChange={num("rerank_candidates")} disabled={!s.reranker_model} />
             hybrid candidates per search.
-          </div>
-          <p className="mt-1 text-xs text-zinc-500">Better ranking, ~100–300 ms per search on GPU. Downloaded on first use.</p>
+          </label>
+          <p className="mt-1 text-xs text-zinc-500">Better ranking, ~100–300 ms per search on GPU. Downloaded after the next index build, or on the first search.</p>
         </div>
         <div className="grid grid-cols-2 gap-4">
-          <div>
-            <label className="label">Auto-sync limit (files)</label>
-            <input type="number" className="input" min={0} value={s.auto_sync_max_files} onChange={num("auto_sync_max_files")} />
-            <p className="mt-1 text-xs text-zinc-500">Searches only sync inline when at most this many files changed. Full builds always run here in the app.</p>
-          </div>
-          <div>
-            <label className="label">Excerpt length (lines)</label>
-            <input type="number" className="input" min={0} value={s.snippet_max_lines} onChange={num("snippet_max_lines")} />
-            <p className="mt-1 text-xs text-zinc-500">Results are trimmed to the best-matching lines. 0 = full chunk.</p>
-          </div>
+          <Field label="Auto-sync limit (files)" hint="Searches update the index in the background when at most this many files changed. Larger updates and full builds run here in the app.">
+            {(id) => <input id={id} type="number" className="input" min={0} value={s.auto_sync_max_files} onChange={num("auto_sync_max_files")} />}
+          </Field>
+          <Field label="Excerpt length (lines)" hint="Results are trimmed to the best-matching lines. 0 = full chunk.">
+            {(id) => <input id={id} type="number" className="input" min={0} value={s.snippet_max_lines} onChange={num("snippet_max_lines")} />}
+          </Field>
         </div>
         <div className="rounded-md border border-zinc-800 p-3">
           <div className="flex items-center justify-between gap-3">
@@ -245,7 +236,7 @@ export function SettingsModal({
           </button>
         </div>
         <div>
-          <label className="label">Data directory</label>
+          <div className="label">Data directory</div>
           <div className="rounded bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-400">{s.data_dir}</div>
         </div>
         {error && <p className="rounded bg-red-500/10 px-3 py-2 text-sm text-red-400">{error}</p>}

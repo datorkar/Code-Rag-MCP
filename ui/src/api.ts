@@ -10,8 +10,10 @@ import type {
   UpdateInfo,
   IndexConfig,
   IndexInfo,
+  IndexPreview,
   ModelSpec,
   SaveResult,
+  SearchOutcome,
 } from "./types";
 
 export const api = {
@@ -26,6 +28,11 @@ export const api = {
   startIndex: (indexId: string, forceFull: boolean) =>
     invoke<void>("start_index", { indexId, forceFull }),
   cancelIndex: (indexId: string) => invoke<boolean>("cancel_index", { indexId }),
+  searchIndex: (indexId: string, query: string, limit: number, pathFilter: string | null, extensions: string[]) =>
+    invoke<SearchOutcome>("search_index", { indexId, query, limit, pathFilter, extensions }),
+  /** Null when a newer request replaced this one. */
+  previewIndex: (index: IndexConfig) => invoke<IndexPreview | null>("preview_index", { index }),
+  cancelPreview: () => invoke<void>("cancel_preview"),
   agentsSnippet: (indexId: string) => invoke<string>("agents_snippet", { indexId }),
   gpuStatus: () => invoke<GpuStatus>("gpu_status"),
   hardwareSummary: () => invoke<HardwareSummary>("hardware_summary"),

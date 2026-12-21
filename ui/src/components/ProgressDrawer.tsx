@@ -1,11 +1,13 @@
 import type { FinishedEvent, IndexInfo, Progress } from "../types";
+import { fmtBytes } from "../presets";
 
 const PHASE_LABEL: Record<Progress["phase"], string> = {
-  waiting: "Waiting for lock",
+  waiting: "Waiting",
   scanning: "Scanning files",
   hashing: "Hashing files",
   deleting: "Removing stale chunks",
   chunking: "Chunking",
+  downloading_model: "Downloading model",
   loading_model: "Loading model",
   embedding: "Embedding",
   building_index: "Building full-text index",
@@ -51,10 +53,11 @@ export function ProgressDrawer({ jobs, finished, indexes, open, onToggle, onCanc
       <button
         className="flex w-full items-center justify-between px-5 py-2 text-left text-xs text-zinc-400 hover:text-zinc-200"
         onClick={onToggle}
+        aria-expanded={open}
       >
         <span>
           {running > 0 ? (
-            <span className="text-indigo-300">● {running} indexing job{running > 1 ? "s" : ""} running</span>
+            <span className="text-indigo-300">● {running} indexing job{running > 1 ? "s" : ""}</span>
           ) : (
             "Indexing activity"
           )}
@@ -67,7 +70,7 @@ export function ProgressDrawer({ jobs, finished, indexes, open, onToggle, onCanc
             const p = jobs[id];
             const f = finished[id];
             if (p) {
-              const embedding = p.phase === "embedding" || p.chunks_total > 0;
+              const embedding = p.phase !== "downloading_model" && (p.phase === "embedding" || p.chunks_total > 0);
               return (
                 <div key={id} className="rounded-md border border-zinc-800 bg-zinc-950/60 p-3">
                   <div className="mb-2 flex items-center justify-between">
@@ -80,6 +83,7 @@ export function ProgressDrawer({ jobs, finished, indexes, open, onToggle, onCanc
                     </button>
                   </div>
                   <div className="space-y-2 text-xs text-zinc-400">
+                    {(p.files_total > 0 || p.phase === "scanning") && (
                     <div>
                       <div className="mb-1 flex justify-between">
                         <span>Files scanned</span>
@@ -90,6 +94,18 @@ export function ProgressDrawer({ jobs, finished, indexes, open, onToggle, onCanc
                       </div>
                       <Bar value={p.files_scanned} total={p.files_total || 1} color="bg-zinc-500" />
                     </div>
+                    )}
+                    {p.phase === "downloading_model" && (
+                      <div>
+                        <div className="mb-1 flex justify-between">
+                          <span>Downloaded (once per model)</span>
+                          <span className="font-mono">
+                            {fmtBytes(p.download_done)} / {p.download_total > 0 ? fmtBytes(p.download_total) : "…"}
+                          </span>
+                        </div>
+                        <Bar value={p.download_done} total={p.download_total} color="bg-sky-500" />
+                      </div>
+                    )}
                     {p.phase === "chunking" && p.files_to_chunk > 0 && (
                       <div>
                         <div className="mb-1 flex justify-between">
@@ -146,7 +162,7 @@ export function ProgressDrawer({ jobs, finished, indexes, open, onToggle, onCanc
                   {f.ok ? "indexed" : f.cancelled ? "cancelled (progress kept)" : "failed"}:{" "}
                   <span className="opacity-80">{f.message}</span>
                 </div>
-                <button className="text-zinc-500 hover:text-zinc-200" onClick={() => onDismiss(id)}>
+                <button className="text-zinc-500 hover:text-zinc-200" onClick={() => onDismiss(id)} aria-label="Dismiss">
                   ×
                 </button>
               </div>

@@ -283,7 +283,29 @@ pub async fn import_index(
         .ok_or_else(|| anyhow!("index '{}' is busy", cfg.id))?;
     let conn = store::connect(paths).await?;
     ChunkStore::drop(&conn, &cfg.id).await?;
-    let store = ChunkStore::open_or_create(&conn, &cfg.id, spec.dim).await?;
+    let id = cfg.id.clone();
+    let res = import_chunks(paths, &conn, r, cfg, manifest, spec.dim, warnings, t0).await;
+    if res.is_err() {
+        // No config entry points at these, so nothing else would remove them.
+        let _ = ChunkStore::drop(&conn, &id).await;
+        let _ = Manifest::delete(paths, &id);
+    }
+    res
+}
+
+/// Fill the new table from the export, verify it and register the index.
+#[allow(clippy::too_many_arguments)]
+async fn import_chunks(
+    paths: &Paths,
+    conn: &lancedb::Connection,
+    r: impl Read,
+    mut cfg: crate::config::IndexConfig,
+    manifest: Manifest,
+    dim: usize,
+    warnings: Vec<String>,
+    t0: Instant,
+) -> Result<ImportReport> {
+    let store = ChunkStore::open_or_create(conn, &cfg.id, dim).await?;
 
     // Load chunks; keep their text per file for verification.
     let reader = StreamReader::try_new(r, None).context("reading export chunks")?;
@@ -330,7 +352,7 @@ pub async fn import_index(
 
     // Verify against the local source: every chunk's text must occur in the
     // local file. Mismatching / missing files are dropped.
-    let root = PathBuf::from(root_path);
+    let root = PathBuf::from(&cfg.root_path);
     let rejected: Vec<String> = tokio::task::spawn_blocking(move || {
         use rayon::prelude::*;
         texts
@@ -373,6 +395,9 @@ pub async fn import_index(
     cfg.chunk_count = total as u64;
     let to_save = cfg.clone();
     AppConfig::update(paths, move |c| {
+        if c.index(&to_save.id).is_some() {
+            bail!("an index with id '{}' already exists", to_save.id);
+        }
         c.indexes.push(to_save);
         Ok(())
     })?;
