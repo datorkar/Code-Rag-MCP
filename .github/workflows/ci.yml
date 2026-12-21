@@ -7,6 +7,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+# Actions are pinned to commits: develop's build cache feeds the signed release.
 # A newer push to the same branch cancels the older, still-running build.
 concurrency:
   group: ci-${{ github.ref }}
@@ -38,21 +42,23 @@ jobs:
       SCCACHE_GHA_ENABLED: ${{ matrix.os == 'ubuntu-latest' && 'true' || 'false' }}
       RUSTC_WRAPPER: ${{ matrix.os == 'ubuntu-latest' && 'sccache' || '' }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
       # protoc for lance's build scripts (arduino/setup-protoc still runs on deprecated Node 20).
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
         with:
           tool: protoc
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
       - if: matrix.os == 'ubuntu-latest'
-        uses: mozilla-actions/sccache-action@v0.0.11
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
       # Linux: registry only (compiled crates live in sccache). Windows: also target/.
       # One cache per OS, written only by develop (≈ one copy per build type in
       # the 10 GB repo budget); other branches and PRs restore without saving.
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: test-${{ matrix.os }}
           cache-targets: ${{ matrix.os != 'ubuntu-latest' }}
@@ -60,7 +66,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/develop' }}
       # The workspace-hack crate must match the dependency graph (see README).
       - if: matrix.os == 'ubuntu-latest'
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
         with:
           tool: cargo-hakari
       - if: matrix.os == 'ubuntu-latest'
@@ -78,32 +84,34 @@ jobs:
     name: installer (windows)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
       # protoc for lance's build scripts (arduino/setup-protoc still runs on deprecated Node 20).
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
         with:
           tool: protoc
       # Windows: cache the compiled target dir (sccache fails on long rustc command lines).
       # Same key as release.yml: releases on main reuse develop's release-profile
       # build (requires develop to be the default branch, see DEVELOPERS.md).
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: windows-release
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/develop' }}
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
-      - run: npm ci
+      - run: npm ci --ignore-scripts
       # Builds rag-mcp (sidecar) and the app into the same target dir, so the
       # shared dependency graph is compiled once.
       - run: npx tauri build
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: local-code-rag-windows-ml
           path: target/release/bundle/**
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: rag-mcp-windows-ml
           path: |

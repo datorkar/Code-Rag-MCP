@@ -9,7 +9,7 @@ export const EXTENSION_PRESETS: Record<string, string[]> = {
 /** Include folders, relative to the index root. */
 export const INCLUDE_PRESETS: Record<string, string[]> = {
   "UE Engine (root = Engine)": ["Source/Runtime", "Source/Editor", "Source/Developer", "Plugins/**/Source", "Shaders"],
-  "UE Engine runtime only": ["Source/Runtime", "Plugins/**/Source/Runtime", "Shaders"],
+  "UE Engine runtime only": ["Source/Runtime", "Plugins/Runtime/**/Source", "Shaders"],
   "UE Project": ["Source", "Plugins/**/Source", "Config"],
   "Project plugins": ["Plugins/**/Source"],
 };

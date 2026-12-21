@@ -219,7 +219,9 @@ pub fn hash_all(
                     Ok(h) => h,
                     Err(e) => {
                         tracing::warn!("cannot hash {}: {e}", f.abs_path.display());
-                        return None;
+                        // Locked by another program: keep what is indexed (not
+                        // "deleted"); the next sync looks at it again.
+                        return previous.get(&f.rel_path).map(|p| (f.rel_path.clone(), p.clone()));
                     }
                 },
             };

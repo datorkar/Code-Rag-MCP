@@ -53,8 +53,15 @@ impl Paths {
     pub fn manifest_file(&self, index_id: &str) -> PathBuf {
         self.root.join("manifests").join(format!("{index_id}.json"))
     }
-    pub fn lock_file(&self, name: &str) -> PathBuf {
+    /// Lock of one index. An index may be called `config`; its lock must not be
+    /// the config file's (ids cannot contain a dot, so this name is free).
+    pub fn lock_file(&self, index_id: &str) -> PathBuf {
+        let name = if index_id.eq_ignore_ascii_case("config") { "index.config" } else { index_id };
         self.root.join("locks").join(format!("{name}.lock"))
+    }
+    /// Lock guarding `config.json`.
+    pub fn config_lock(&self) -> PathBuf {
+        self.root.join("locks").join("config.lock")
     }
     pub fn lancedb_dir(&self) -> PathBuf {
         self.root.join("lancedb")

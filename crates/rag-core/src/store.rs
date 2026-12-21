@@ -68,6 +68,15 @@ pub async fn connect(paths: &Paths) -> Result<Connection> {
         .with_context(|| format!("opening LanceDB at {}", uri.display()))
 }
 
+/// Small data files tolerated before an incremental sync merges them.
+const MAX_SMALL_FRAGMENTS: usize = 24;
+
+/// Old table versions are kept this long: a search in another process may
+/// still be reading one.
+fn prune_age() -> chrono::Duration {
+    chrono::Duration::minutes(10)
+}
+
 /// Index phase progress: `(completed_step, total_steps, label)`.
 pub type IndexProgress<'a> = dyn FnMut(usize, usize, &str) + Send + 'a;
 
@@ -206,6 +215,11 @@ impl ChunkStore {
         }
         progress(0, 1, "updating keyword index");
         self.drop_vector_index().await;
+        // Every sync adds small data files; merge them before they pile up.
+        let small = self.table.stats().await.map(|s| s.fragment_stats.num_small_fragments).unwrap_or(0);
+        if small >= MAX_SMALL_FRAGMENTS {
+            self.compact().await;
+        }
         if let Err(e) = self
             .table
             .optimize(lancedb::table::OptimizeAction::Index(lancedb::table::OptimizeOptions::default()))
@@ -214,6 +228,7 @@ impl ChunkStore {
             tracing::warn!("incremental index update failed ({e}); rebuilding");
             return self.rebuild_indices(progress).await;
         }
+        self.prune(prune_age()).await;
         progress(1, 1, "indexes ready");
         Ok([0.0; 4])
     }
@@ -256,13 +271,7 @@ impl ChunkStore {
         // afterwards (measured ~17% faster on 205k chunks).
         progress(0, STEPS, "compacting");
         let t = std::time::Instant::now();
-        if let Err(e) = self
-            .table
-            .optimize(lancedb::table::OptimizeAction::Compact { options: Default::default(), remap_options: None })
-            .await
-        {
-            tracing::warn!("compaction failed: {e}");
-        }
+        self.compact().await;
         secs[0] = t.elapsed().as_secs_f64();
 
         progress(1, STEPS, "building keyword index");
@@ -295,10 +304,28 @@ impl ChunkStore {
 
         progress(3, STEPS, "cleaning up old versions");
         let t = std::time::Instant::now();
+        self.prune(prune_age()).await;
+        secs[3] = t.elapsed().as_secs_f64();
+        progress(STEPS, STEPS, "indexes ready");
+        Ok(secs)
+    }
+
+    async fn compact(&self) {
+        if let Err(e) = self
+            .table
+            .optimize(lancedb::table::OptimizeAction::Compact { options: Default::default(), remap_options: None })
+            .await
+        {
+            tracing::warn!("compaction failed: {e}");
+        }
+    }
+
+    /// Delete table versions (and the files only they use) older than `age`.
+    pub async fn prune(&self, age: chrono::Duration) {
         if let Err(e) = self
             .table
             .optimize(lancedb::table::OptimizeAction::Prune {
-                older_than: Some(chrono::Duration::hours(1)),
+                older_than: Some(age),
                 delete_unverified: Some(false),
                 error_if_tagged_old_versions: Some(false),
             })
@@ -306,9 +333,6 @@ impl ChunkStore {
         {
             tracing::warn!("cleanup failed: {e}");
         }
-        secs[3] = t.elapsed().as_secs_f64();
-        progress(STEPS, STEPS, "indexes ready");
-        Ok(secs)
     }
 
     /// Hybrid search: vector similarity + BM25, fused with Reciprocal Rank Fusion.
@@ -341,7 +365,8 @@ impl ChunkStore {
         };
 
         let mut hits = Vec::new();
-        for b in &batches {
+        // A search without matches yields batches that lack the selected columns.
+        for b in batches.iter().filter(|b| b.num_rows() > 0) {
             let col = |n: &str| b.column_by_name(n).with_context(|| format!("missing column {n}"));
             let path = col("path")?.as_string::<i32>().clone();
             let start = col("start_line")?.as_primitive::<arrow_array::types::UInt32Type>().clone();

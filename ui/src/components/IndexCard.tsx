@@ -50,6 +50,14 @@ export const IndexCard = memo(function IndexCard({ ix, progress, onIndex, onEdit
             <span className={`rounded border px-1.5 py-px text-[11px] font-medium ${BADGE[status]}`}>
               {LABEL[status]}
             </span>
+            {ix.incomplete && !ix.needs_rebuild && !busy && (
+              <span
+                className="rounded border border-amber-600/40 bg-amber-500/10 px-1.5 py-px text-[11px] text-amber-300"
+                title="The last build was cancelled or interrupted. Index now continues where it stopped."
+              >
+                Incomplete
+              </span>
+            )}
             {ix.needs_rebuild && !busy && (
               <span className="rounded border border-red-600/40 bg-red-500/10 px-1.5 py-px text-[11px] text-red-300">
                 Rebuild required

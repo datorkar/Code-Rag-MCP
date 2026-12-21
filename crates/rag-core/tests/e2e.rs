@@ -422,3 +422,204 @@ async fn quality_features() {
         }
     }
 }
+
+// --- regressions fixed in 0.1.5 -----------------------------------------------
+
+use rag_core::{lock::FileLock, manifest::{FileEntry, Manifest}, store, IndexStatus, SearchFilter};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+const SMALL: &str = "BAAI/bge-small-en-v1.5";
+
+fn fixture(id: &str, files: usize) -> (tempfile::TempDir, tempfile::TempDir, Engine) {
+    let (data, src) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let engine = Engine::with_paths(Paths::at(data.path()).unwrap());
+    #[cfg(unix)]
+    if let Ok(m) = std::env::var("RAG_TEST_MODELS") {
+        std::fs::remove_dir_all(engine.paths.models_dir()).ok();
+        std::os::unix::fs::symlink(m, engine.paths.models_dir()).unwrap();
+    }
+    for i in 0..files {
+        std::fs::write(
+            src.path().join(format!("F{i}.cpp")),
+            format!("void UThing{i}::DoWork{i}(int Value)\n{{\n    Counter{i} += Value * {i};\n}}\n"),
+        )
+        .unwrap();
+    }
+    engine.update_settings(|c| c.reranker_model = None).unwrap();
+    let ix = IndexConfig {
+        id: id.into(),
+        root_path: src.path().to_string_lossy().into(),
+        embed_model: SMALL.into(),
+        allowed_extensions: vec![".cpp".into()],
+        chunk_size: 500,
+        chunk_overlap: 0,
+        ..Default::default()
+    };
+    engine.save_index(ix, None).unwrap();
+    (data, src, engine)
+}
+
+/// An index called `config` used to share its lock with config.json and hang.
+#[tokio::test(flavor = "multi_thread")]
+async fn index_named_config_does_not_deadlock() {
+    let (_d, _s, engine) = fixture("config", 0);
+    assert_ne!(engine.paths.lock_file("config"), engine.paths.config_lock());
+    assert_ne!(engine.paths.lock_file("Config"), engine.paths.config_lock());
+    let r = tokio::spawn(async move { engine.sync("config", SyncOptions::default()).await });
+    tokio::time::timeout(Duration::from_secs(20), r).await.expect("no deadlock").unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ids_differing_in_case_and_device_names_are_rejected() {
+    let (_d, _s, engine) = fixture("game", 0);
+    let mut ix = engine.config().unwrap().index("game").unwrap().clone();
+    for bad in ["Game", "nul", "COM1"] {
+        ix.id = bad.into();
+        assert!(engine.save_index(ix.clone(), None).is_err(), "{bad}");
+    }
+}
+
+/// A rebuild (settings changed, or forced) must not drop the index before the
+/// source folder has been scanned.
+#[tokio::test(flavor = "multi_thread")]
+async fn rebuild_with_missing_root_keeps_index() {
+    let (_d, src, engine) = fixture("a", 0);
+    let mut m = Manifest { fingerprint: "v3|other|500|0".into(), ..Default::default() };
+    m.files.insert("A.cpp".into(), FileEntry { hash: "x".into(), size: 1, mtime_ns: 1 });
+    m.save(&engine.paths, "a").unwrap();
+    let conn = store::connect(&engine.paths).await.unwrap();
+    store::ChunkStore::open_or_create(&conn, "a", 384).await.unwrap();
+    // Folder there but empty (unsynced workspace), then gone (drive offline).
+    assert!(engine.sync("a", SyncOptions::default()).await.is_err());
+    std::fs::remove_dir_all(src.path()).unwrap();
+    for force_full in [false, true] {
+        assert!(engine.sync("a", SyncOptions { force_full, ..Default::default() }).await.is_err());
+    }
+    assert!(store::ChunkStore::open(&conn, "a").await.unwrap().is_some(), "table kept");
+    let kept = Manifest::load(&engine.paths, "a").unwrap();
+    assert_eq!((kept.files.len(), kept.building), (1, false));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_works_while_waiting_and_search_lock_is_not_indexing() {
+    let (_d, _s, engine) = fixture("a", 0);
+    let lock = engine.paths.lock_file("a");
+    let held = FileLock::try_exclusive(&lock).unwrap().unwrap();
+    assert_eq!(engine.list().unwrap()[0].status, IndexStatus::Indexing);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (c, e) = (cancel.clone(), engine.clone());
+    let job = tokio::spawn(async move { e.sync("a", SyncOptions { cancel: c, ..Default::default() }).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    cancel.store(true, Ordering::Relaxed);
+    let r = tokio::time::timeout(Duration::from_secs(5), job).await.expect("cancel is noticed").unwrap();
+    assert!(r.unwrap_err().is::<rag_core::Cancelled>());
+    drop(held);
+    let _search = FileLock::try_shared(&lock).unwrap().unwrap();
+    assert_ne!(engine.list().unwrap()[0].status, IndexStatus::Indexing);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deny_full_refuses_builds() {
+    let (_d, _s, engine) = fixture("a", 1);
+    let e = engine.sync("a", SyncOptions { deny_full: true, ..Default::default() }).await.unwrap_err();
+    assert!(e.is::<rag_core::SyncTooLarge>(), "{e:#}");
+}
+
+/// A cancelled rebuild is reported as unfinished and resumed by the next sync.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn cancelled_rebuild_is_incomplete_until_resumed() {
+    let (_d, _s, engine) = fixture("a", 1200);
+    engine.update_settings(|c| c.embed_token_budget = 1024).unwrap();
+    engine.sync("a", SyncOptions::default()).await.unwrap();
+    assert!(!engine.list().unwrap()[0].incomplete);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let c = cancel.clone();
+    let progress: rag_core::ProgressFn = Arc::new(move |p| {
+        if p.chunks_embedded > 100 {
+            c.store(true, Ordering::Relaxed)
+        }
+    });
+    let r = engine.sync("a", SyncOptions { force_full: true, cancel, progress: Some(progress), ..Default::default() }).await;
+    assert!(r.unwrap_err().is::<rag_core::Cancelled>());
+    let info = engine.list().unwrap().remove(0);
+    assert_eq!((info.status, info.incomplete, info.needs_rebuild), (IndexStatus::Stale, true, false));
+    let out = engine.search("a", "DoWork5", 3, false).await.unwrap();
+    assert!(out.notes.iter().any(|n| n.contains("incomplete")), "{:?}", out.notes);
+    let r = engine.sync("a", SyncOptions::default()).await.unwrap();
+    assert!(!r.full_rebuild && r.files_added < 1200, "resumed: {r:?}");
+    assert_eq!(r.total_chunks, 1200);
+    assert!(!engine.list().unwrap()[0].incomplete);
+    let out = engine.search("a", "DoWork1199", 3, false).await.unwrap();
+    // Near-identical files tie on the vector side; the exact name must be found.
+    assert!(out.hits.iter().any(|h| h.path == "F1199.cpp"), "{:?}", out.hits);
+    let conn = store::connect(&engine.paths).await.unwrap();
+    assert!(store::ChunkStore::open(&conn, "a").await.unwrap().unwrap().has_fts_index().await);
+    assert!(out.notes.is_empty(), "{:?}", out.notes);
+}
+
+/// "Save only" after a model change: searches use the model of the stored vectors.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn changed_model_searches_old_index() {
+    let (_d, _s, engine) = fixture("a", 30);
+    engine.sync("a", SyncOptions::default()).await.unwrap();
+    let mut ix = engine.config().unwrap().index("a").unwrap().clone();
+    for model in ["sentence-transformers/all-MiniLM-L6-v2", "jinaai/jina-embeddings-v2-base-code"] {
+        ix.embed_model = model.into();
+        assert!(engine.save_index(ix.clone(), Some("a")).unwrap().needs_rebuild);
+        let out = engine.search("a", "DoWork7", 3, false).await.unwrap();
+        assert_eq!(out.hits[0].path, "F7.cpp");
+        assert!(out.notes.iter().any(|n| n.contains("settings changed")), "{:?}", out.notes);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn path_filters_ignore_case_and_may_match_nothing() {
+    let (_d, src, engine) = fixture("a", 0);
+    for d in ["Runtime/My_Dir", "Runtime/MyXDir"] {
+        std::fs::create_dir_all(src.path().join(d)).unwrap();
+        std::fs::write(src.path().join(d).join("A.cpp"), "void Alpha() { int a; }\n").unwrap();
+    }
+    engine.sync("a", SyncOptions::default()).await.unwrap();
+    let abs = format!("{}/Runtime/My_Dir/**", src.path().display());
+    for (glob, exts, n) in [
+        ("Runtime/My_Dir/**", vec![], 1),
+        ("runtime/my_dir", vec![], 1),
+        (abs.as_str(), vec![], 1),
+        ("Runtime", vec![], 2),
+        ("Nope/**", vec![], 0),
+        ("", vec![".h".to_string()], 0),
+    ] {
+        let f = SearchFilter { path_glob: Some(glob.into()), extensions: exts };
+        assert_eq!(engine.search_filtered("a", "Alpha", 5, false, &f).await.unwrap().hits.len(), n, "{glob}");
+    }
+}
+
+/// Many small syncs must not pile up data files.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn small_syncs_are_compacted_and_pruned() {
+    fn files(p: &std::path::Path) -> usize {
+        std::fs::read_dir(p).into_iter().flatten().flatten().map(|e| if e.path().is_dir() { files(&e.path()) } else { 1 }).sum()
+    }
+    let (_d, src, engine) = fixture("a", 400);
+    engine.sync("a", SyncOptions::default()).await.unwrap();
+    for k in 0..40 {
+        std::fs::write(src.path().join(format!("F{k}.cpp")), format!("void Edited{k}() {{ int v = {k}; }}\n")).unwrap();
+        engine.sync("a", SyncOptions::default()).await.unwrap();
+    }
+    let conn = store::connect(&engine.paths).await.unwrap();
+    let st = store::ChunkStore::open(&conn, "a").await.unwrap().unwrap();
+    let frags = st.table.stats().await.unwrap().fragment_stats.num_fragments;
+    assert!(frags <= 26, "{frags} fragments");
+    // Old versions are only kept for a few minutes; drop them now to see what remains.
+    st.prune(chrono::Duration::zero()).await;
+    let n = files(&engine.paths.lancedb_dir());
+    assert!(n < 200, "{n} files left");
+    assert_eq!(st.count().await.unwrap(), 400);
+    let out = engine.search("a", "Edited39", 3, false).await.unwrap();
+    assert_eq!(out.hits[0].path, "F39.cpp");
+}

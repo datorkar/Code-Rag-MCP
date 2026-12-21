@@ -212,9 +212,14 @@ fn start_index(
                 ok: true,
                 cancelled: false,
                 message: format!(
-                    "+{} ~{} -{} files · {} chunks embedded, {} reused · {} total · {:.1}s ({})",
-                    r.files_added, r.files_modified, r.files_removed, r.chunks_embedded,
-                    r.chunks_reused, r.total_chunks, r.duration_secs, r.timings
+                    "+{} ~{} -{} files{} · {} chunks embedded, {} reused · {} total · {:.1}s ({})",
+                    r.files_added, r.files_modified, r.files_removed,
+                    if r.files_unreadable > 0 {
+                        format!(" · {} could not be read (in use?), retried next time", r.files_unreadable)
+                    } else {
+                        String::new()
+                    },
+                    r.chunks_embedded, r.chunks_reused, r.total_chunks, r.duration_secs, r.timings
                 ),
             },
             Err(e) => FinishedEvent {
@@ -425,7 +430,7 @@ fn claude_md(indexes: &[IndexConfig]) -> String {
          Use the `local-code-rag` MCP tools before grepping large codebases:\n\
          - `list_indexes` – show available indexes\n\
          - `search_index(index_id, query, limit?)` – hybrid semantic + keyword search, returns snippets with file:line\n\
-         - `reindex_path(index_id, force_full?)` – re-sync an index after large changes\n\n\
+         - `reindex_path(index_id)` – re-sync an index after large changes\n\n\
          Available indexes:\n",
     );
     for i in indexes {
@@ -757,6 +762,8 @@ fn open_url(url: &str) -> CmdResult<()> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Before loading ONNX Runtime: a failed update may have left its DLL renamed.
+    cleanup_moved_files();
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -768,7 +775,6 @@ pub fn run() {
         tracing::error!("ONNX Runtime unavailable: {e:#}");
     }
     let engine = Engine::new().expect("failed to initialise data directory");
-    cleanup_moved_files();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())

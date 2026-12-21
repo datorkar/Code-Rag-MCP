@@ -259,7 +259,7 @@ pub fn gpu_available() -> bool {
     }
 }
 
-/// True when every GPU found is an integrated one (Intel iGPU / APU). These
+/// True when every GPU found is an integrated one (Intel iGPU / AMD APU). These
 /// share RAM with the system and drive the display, so heavy batches freeze
 /// the desktop. Only Windows ML builds can tell.
 pub fn integrated_gpu_only() -> bool {
@@ -267,7 +267,13 @@ pub fn integrated_gpu_only() -> bool {
     {
         let Ok(i) = info() else { return false };
         let gpus: Vec<_> = i.devices.iter().filter(|d| d.kind == "gpu").collect();
-        !gpus.is_empty() && gpus.iter().all(|d| d.vendor.to_ascii_lowercase().contains("intel"))
+        if gpus.is_empty() {
+            return false;
+        }
+        // The vendor alone cannot tell (Intel Arc cards, AMD APUs); it is only
+        // the fallback when the adapters can't be read.
+        crate::hardware::integrated_only()
+            .unwrap_or_else(|| gpus.iter().all(|d| d.vendor.to_ascii_lowercase().contains("intel")))
     }
     #[cfg(not(feature = "winml"))]
     {

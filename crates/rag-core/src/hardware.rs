@@ -95,10 +95,12 @@ fn is_integrated(name: &str, vram_gb: f32) -> bool {
     let igpu_name = n.contains("uhd graphics")
         || n.contains("iris")
         || n.contains("hd graphics")
-        || (n.contains("intel") && n.contains("arc") && !n.contains("arc(tm) a") && !n.contains("arc a") && !n.contains(" b5") && !n.contains(" b7"))
+        || (n.contains("intel") && n.contains("arc") && !n.contains("arc(tm) a") && !n.contains("arc a") && !n.contains(" pro a") && !n.contains(" pro b") && !n.contains(" b5") && !n.contains(" b7"))
         || n.trim_end().ends_with("radeon(tm) graphics")
         || n.trim_end().ends_with("radeon graphics")
         || n.contains("radeon 7")
+        || n.contains("radeon(tm) 7")
+        || n.contains("radeon(tm) 8")
         || n.contains("radeon 8")
         || n.contains("adreno");
     igpu_name || (vram_gb > 0.0 && vram_gb < 2.0)
@@ -116,6 +118,16 @@ pub fn detect() -> Hardware {
         ram_gb: ram_bytes() as f32 / (1u64 << 30) as f32,
         gpus: gpus(),
     }
+}
+
+/// `Some(true)` when every display adapter is an integrated GPU, `None` when
+/// no adapter could be read. Detected once per process.
+pub fn integrated_only() -> Option<bool> {
+    static ONLY: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *ONLY.get_or_init(|| {
+        let g = gpus();
+        (!g.is_empty()).then(|| g.iter().all(|g| g.integrated))
+    })
 }
 
 #[cfg(windows)]
@@ -223,6 +235,8 @@ mod tests {
         assert_eq!(recommend(&hw(&[("AMD Radeon(TM) Graphics", 4.0)])).tier, Tier::Integrated);
         // Laptop with iGPU + discrete GPU uses the discrete one.
         assert_eq!(recommend(&hw(&[("Intel(R) UHD Graphics", 0.1), ("NVIDIA GeForce RTX 4070 Laptop GPU", 8.0)])).tier, Tier::Gpu);
+        assert_eq!(recommend(&hw(&[("Intel(R) Arc(TM) Pro B50 Graphics", 16.0)])).tier, Tier::Gpu);
+        assert_eq!(recommend(&hw(&[("AMD Radeon(TM) 780M", 4.0)])).tier, Tier::Integrated);
         assert_eq!(recommend(&hw(&[("Intel(R) Arc(TM) A770 Graphics", 16.0)])).tier, Tier::Gpu);
         let cpu = recommend(&hw(&[]));
         assert_eq!((cpu.tier, cpu.precision), (Tier::Cpu, Precision::Int8));

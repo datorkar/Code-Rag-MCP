@@ -36,9 +36,6 @@ struct SearchArgs {
 struct ReindexArgs {
     /// Index id from `list_indexes`.
     index_id: String,
-    /// Drop all stored chunks and rebuild from scratch (default false = incremental).
-    #[serde(default)]
-    force_full: bool,
 }
 
 #[derive(Clone)]
@@ -104,7 +101,13 @@ impl RagServer {
                 c.embed_model,
                 c.chunk_count,
                 c.last_indexed_at.map(|t| t.to_rfc3339()).unwrap_or_else(|| "never".into()),
-                if i.needs_rebuild { " (settings changed, full rebuild pending)" } else { "" },
+                if i.needs_rebuild {
+                    " (settings changed, full rebuild pending)"
+                } else if i.incomplete {
+                    " (last build was interrupted, results incomplete)"
+                } else {
+                    ""
+                },
             );
         }
         out
@@ -175,11 +178,11 @@ impl RagServer {
     }
 
     #[tool(
-        description = "Re-synchronise a local code index with the files on disk (incremental by default: only new/modified/deleted files are processed). Set force_full=true to rebuild from scratch. Large updates can take several minutes; prefer asking the user to use the Local Code RAG app for initial builds."
+        description = "Re-synchronise a local code index with the files on disk (incremental: only new/modified/deleted files are processed). Large updates can take several minutes. First builds and full rebuilds are refused here: ask the user to run them in the Local Code RAG app."
     )]
     async fn reindex_path(&self, Parameters(args): Parameters<ReindexArgs>) -> String {
         let opts = SyncOptions {
-            force_full: args.force_full,
+            deny_full: true,
             lock_timeout: Some(std::time::Duration::from_secs(10)),
             ..Default::default()
         };
@@ -188,7 +191,7 @@ impl RagServer {
                 "Index '{}' synced in {:.1}s{}: scanned {} files (+{} added, ~{} modified, -{} removed), embedded {} chunks ({} reused), {} chunks total.",
                 r.index_id,
                 r.duration_secs,
-                if r.full_rebuild { " (full rebuild)" } else { "" },
+                if r.files_unreadable > 0 { format!(" ({} files could not be read)", r.files_unreadable) } else { String::new() },
                 r.files_scanned,
                 r.files_added,
                 r.files_modified,

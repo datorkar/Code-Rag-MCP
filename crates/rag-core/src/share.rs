@@ -162,6 +162,9 @@ pub async fn export_index(paths: &Paths, index_id: &str, out: &Path, label: Opti
     let conn = store::connect(paths).await?;
     let store = ChunkStore::open(&conn, index_id).await?.ok_or_else(|| anyhow!("index '{index_id}' has not been built yet"))?;
     let manifest = Manifest::load(paths, index_id)?;
+    if manifest.building {
+        bail!("the last build of '{index_id}' was interrupted; run \"Index now\" before exporting");
+    }
     let chunk_count = store.count().await?;
     let dim = crate::embedder::model_spec(&ix.embed_model)?.dim;
 
@@ -188,6 +191,7 @@ pub async fn export_index(paths: &Paths, index_id: &str, out: &Path, label: Opti
         fingerprint: manifest.fingerprint.clone(),
         files,
         boilerplate: manifest.boilerplate.clone(),
+        building: false,
     };
 
     let tmp = out.with_extension("lcrag.part");
@@ -262,9 +266,15 @@ pub async fn import_index(
     let mut cfg = meta.index.clone();
     cfg.id = id.to_string();
     cfg.name = name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| meta.label.clone().unwrap_or(cfg.name.clone()));
+    // Names stay on one line, and the exporter's description is dropped: both
+    // are shown to Claude, and a crafted file could smuggle in instructions.
+    cfg.name = cfg.name.split(char::is_control).collect::<Vec<_>>().join(" ").chars().take(120).collect();
+    cfg.description = None;
     cfg.root_path = root_path.to_string();
     cfg.normalize()?;
-    if AppConfig::load(paths)?.index(&cfg.id).is_some() {
+    let app = AppConfig::load(paths)?;
+    app.check_id_case(&cfg.id)?;
+    if app.index(&cfg.id).is_some() {
         bail!("an index with id '{}' already exists", cfg.id);
     }
 
@@ -355,7 +365,7 @@ pub async fn import_index(
         })
         .collect();
     let file_count = files.len();
-    Manifest { fingerprint: cfg.fingerprint(), files, boilerplate: manifest.boilerplate }.save(paths, &cfg.id)?;
+    Manifest { fingerprint: cfg.fingerprint(), files, boilerplate: manifest.boilerplate, building: false }.save(paths, &cfg.id)?;
 
     store.rebuild_indices(&mut |_, _, _| {}).await?;
     let total = store.count().await?;

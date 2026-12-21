@@ -192,8 +192,8 @@ export function IndexModal({ initial, isNew, models, onClose, onSave }: Props) {
           )}
           {rebuildNeeded && (
             <p className="mt-2 rounded border border-amber-600/40 bg-amber-500/10 px-2.5 py-1.5 text-xs text-amber-300">
-              Changing the model or chunking invalidates all {initial.chunk_count.toLocaleString()} stored chunks — a
-              full rebuild is required before search works again.
+              Changing the model or chunking invalidates all {initial.chunk_count.toLocaleString()} stored chunks.
+              Until you rebuild, searches keep using the old index.
             </p>
           )}
         </div>

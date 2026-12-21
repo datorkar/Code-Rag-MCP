@@ -70,12 +70,15 @@ pub struct SyncOptions {
     /// Refuse (without touching anything) if a full rebuild is needed or more
     /// than this many files changed. Used by search-triggered auto-sync.
     pub max_changed_files: Option<usize>,
+    /// Refuse (without touching anything) when a full (re)build is needed.
+    /// Used by the MCP `reindex_path` tool.
+    pub deny_full: bool,
 }
 
 /// Returned by a capped sync that would be too large to run inline.
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum SyncTooLarge {
-    #[error("index needs a full (re)build")]
+    #[error("index needs a full (re)build, which only runs in the Local Code RAG app")]
     FullRebuild,
     #[error("{changed} files changed (auto-sync limit is {cap})")]
     TooManyFiles { changed: usize, cap: usize },
@@ -118,6 +121,8 @@ pub struct SyncReport {
     pub files_added: usize,
     pub files_modified: usize,
     pub files_removed: usize,
+    /// Changed files that could not be read; retried by the next sync.
+    pub files_unreadable: usize,
     pub chunks_embedded: usize,
     /// Chunks whose vector was reused (unchanged text or duplicate in this sync).
     pub chunks_reused: usize,
@@ -171,6 +176,21 @@ fn cpu_pool(threads: Option<usize>) -> Result<rayon::ThreadPool> {
         b = b.num_threads(n);
     }
     Ok(b.build()?)
+}
+
+/// Wait for the index lock; cancelling stops the wait.
+async fn lock_index(path: &std::path::Path, timeout: Option<Duration>, cancel: &AtomicBool) -> Result<Option<FileLock>> {
+    let start = Instant::now();
+    loop {
+        check(cancel)?;
+        if let Some(l) = FileLock::try_exclusive(path)? {
+            return Ok(Some(l));
+        }
+        if timeout.is_some_and(|t| start.elapsed() >= t) {
+            return Ok(None);
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
 }
 
 fn check(cancel: &AtomicBool) -> Result<()> {
@@ -239,7 +259,7 @@ async fn sync_inner(
     let cancel = opts.cancel.clone();
 
     rep.phase(Phase::Waiting, "waiting for index lock".to_string());
-    let _lock = FileLock::exclusive(&paths.lock_file(index_id), opts.lock_timeout)
+    let _lock = lock_index(&paths.lock_file(index_id), opts.lock_timeout, &cancel)
         .await?
         .ok_or_else(|| anyhow!("index '{index_id}' is busy (being indexed by another process)"))?;
 
@@ -251,15 +271,14 @@ async fn sync_inner(
     let full = opts.force_full
         || manifest.fingerprint != cfg.fingerprint()
         || (existing.is_none() && !manifest.files.is_empty());
-    if full && opts.max_changed_files.is_some() {
+    if full && (opts.deny_full || opts.max_changed_files.is_some()) {
         bail!(SyncTooLarge::FullRebuild);
     }
+    let previous_files = manifest.files.len();
     if full {
-        tracing::info!("[{index_id}] full rebuild");
-        drop(existing);
-        ChunkStore::drop(&conn, index_id).await?;
-        manifest = Manifest { fingerprint: cfg.fingerprint(), ..Default::default() };
-        manifest.save(paths, index_id)?;
+        // In memory only: the stored index stays untouched until the scan below
+        // has shown that the source is there.
+        manifest = Manifest { fingerprint: cfg.fingerprint(), building: true, ..Default::default() };
     }
 
     // --- walk + hash -------------------------------------------------------
@@ -313,12 +332,12 @@ async fn sync_inner(
     };
     // An empty scan of a previously indexed folder is almost always an
     // unmounted drive / unsynced workspace, not a real mass delete: keep the index.
-    if files.is_empty() && !manifest.files.is_empty() && !opts.force_full {
+    if files.is_empty() && previous_files > 0 && !opts.force_full {
         bail!(
             "no matching files found under '{}' (previously {}); is the folder/drive available, and do the \
              include folders / extensions still match? Use Full rebuild if the files were really removed.",
             cfg.root_path,
-            manifest.files.len()
+            previous_files
         );
     }
     if full {
@@ -336,6 +355,13 @@ async fn sync_inner(
         if !manifest.boilerplate.is_empty() {
             tracing::info!("[{index_id}] {} shared licence header(s) excluded", manifest.boilerplate.len());
         }
+        check(&cancel)?;
+        tracing::info!("[{index_id}] full rebuild");
+        drop(existing);
+        // Table first: if we stop in between, a missing table with a filled
+        // manifest makes the next sync a full rebuild again.
+        ChunkStore::drop(&conn, index_id).await?;
+        manifest.save(paths, index_id)?;
     }
     rep.p.files_scanned = files.len();
     rep.p.files_total = files.len();
@@ -383,7 +409,7 @@ async fn sync_inner(
                 })
                 .await?;
         }
-        return finish(paths, index_id, &store, report, rep).await;
+        return finish(paths, index_id, &store, manifest, report, rep).await;
     }
 
     // --- delete stale chunks ----------------------------------------------
@@ -420,11 +446,11 @@ async fn sync_inner(
     let chunk_size = cfg.chunk_size.min(spec.max_chunk_chars);
     let overlap = if cfg.chunk_overlap >= chunk_size { chunk_size / 10 } else { cfg.chunk_overlap };
     let boilerplate: std::collections::HashSet<String> = manifest.boilerplate.iter().cloned().collect();
-    let chunks: Vec<Chunk> = {
+    let (chunks, unreadable): (Vec<Chunk>, Vec<String>) = {
         let cancel = cancel.clone();
         let threads = app.intra_threads();
         let (cb, base) = (rep.cb.clone(), rep.p.clone());
-        tokio::task::spawn_blocking(move || -> Result<Vec<Chunk>> {
+        tokio::task::spawn_blocking(move || -> Result<(Vec<Chunk>, Vec<String>)> {
             // Files are independent: chunk them in parallel, reporting progress.
             use rayon::prelude::*;
             let total = jobs.len();
@@ -439,19 +465,19 @@ async fn sync_inner(
                     }
                 }
             };
-            let per_file: Vec<Vec<Chunk>> = cpu_pool(threads)?.install(|| {
+            let per_file: Vec<Result<Vec<Chunk>, String>> = cpu_pool(threads)?.install(|| {
                 jobs.par_iter()
                     .map(|(rel, path)| {
                         if cancel.load(Ordering::Relaxed) {
-                            return Vec::new();
+                            return Ok(Vec::new());
                         }
                         let out = match std::fs::read(path) {
                             Ok(bytes) => {
-                                chunk_file(rel, &String::from_utf8_lossy(&bytes), chunk_size, overlap, &boilerplate)
+                                Ok(chunk_file(rel, &String::from_utf8_lossy(&bytes), chunk_size, overlap, &boilerplate))
                             }
                             Err(e) => {
                                 tracing::warn!("cannot read {}: {e}", path.display());
-                                Vec::new()
+                                Err(rel.clone())
                             }
                         };
                         report(done.fetch_add(1, Ordering::Relaxed) + 1);
@@ -460,7 +486,14 @@ async fn sync_inner(
                     .collect()
             });
             check(&cancel)?;
-            Ok(per_file.into_iter().flatten().collect())
+            let (mut chunks, mut unreadable) = (Vec::new(), Vec::new());
+            for f in per_file {
+                match f {
+                    Ok(c) => chunks.extend(c),
+                    Err(rel) => unreadable.push(rel),
+                }
+            }
+            Ok((chunks, unreadable))
         })
         .await??
     };
@@ -469,6 +502,12 @@ async fn sync_inner(
     for c in &chunks {
         *remaining.get_mut(&c.rel_path).expect("chunk of changed file") += 1;
     }
+    // Unreadable files (locked by another program) stay out of the manifest, so
+    // the next sync tries them again.
+    for p in &unreadable {
+        remaining.remove(p);
+    }
+    report.files_unreadable = unreadable.len();
     // Files that produced no chunks are complete already.
     for (p, n) in &remaining {
         if *n == 0 {
@@ -530,109 +569,116 @@ async fn sync_inner(
     const FLUSH_ROWS: usize = 2048;
     let mut pending = WriteBatch::default();
 
-    // Reused chunks go straight to the writer.
-    for i in 0..chunks.len() {
-        if let Some(v) = vecs[i].take() {
-            pending.push(&chunks[i], &hashes[i], v);
-            if pending.len() >= FLUSH_ROWS {
-                tx.send(std::mem::take(&mut pending)).await.map_err(|_| anyhow!("writer stopped"))?;
-            }
-        }
-    }
-
-    // --- embed (length-sorted, token-budget batches) --------------------------
-    let max_len = embedder::max_length_for_chunk_size(chunk_size);
-    // Longest first: out-of-memory shows up immediately, and the token-based
-    // ETA is accurate from the start.
-    unique.sort_by_key(|&i| std::cmp::Reverse(chunks[i].text.len()));
-    let tokens: Vec<usize> =
-        unique.iter().map(|&i| crate::batching::est_tokens(chunks[i].text.len(), max_len)).collect();
-    rep.p.chunks_total = unique.len();
-    rep.tokens_total = tokens.iter().sum();
-
-    let mut cancelled = false;
-    if !unique.is_empty() {
-        let t_model = Instant::now();
-        rep.phase(Phase::LoadingModel, format!("loading {}", spec.id));
-        let gpu = !matches!(app.execution_provider, crate::ExecutionProvider::Cpu);
-        let low = app.low_impact();
-        let threads = app.intra_threads();
-        let n_workers = match app.embed_workers {
-            0 if gpu && !low => crate::batching::GPU_WORKERS,
-            0 => 1,
-            n => n.min(8),
-        };
-        let mut workers = Vec::with_capacity(n_workers);
-        for w in 0..n_workers {
-            let (model, ep, dir) = (cfg.embed_model.clone(), app.execution_provider, paths.models_dir());
-            let variant = cfg.model_variant(&app);
-            workers.push(
-                tokio::task::spawn_blocking(move || embedder::cached_worker(&model, ep, &dir, max_len, variant, threads, w))
-                    .await??,
-            );
-        }
-        report.timings.load_model = t_model.elapsed().as_secs_f64();
-
-        // The budget is the total across workers: each in-flight batch gets its share.
-        let total_budget = match app.embed_token_budget {
-            0 if gpu && !low => crate::batching::GPU_TOKEN_BUDGET,
-            0 => crate::batching::CPU_TOKEN_BUDGET,
-            n => n,
-        };
-        let budget = Arc::new(std::sync::atomic::AtomicUsize::new((total_budget / n_workers).max(512)));
-        let reused_msg = (report.chunks_reused > 0).then(|| format!("{} chunks reused", report.chunks_reused));
-        rep.phase(Phase::Embedding, reused_msg);
-        rep.embed_start = Some(Instant::now());
-
-        // Up to `n_workers` batches in flight; each worker session is used by
-        // one batch at a time. Results are written as they complete.
-        let mut inflight = futures::stream::FuturesUnordered::new();
-        let mut free: Vec<usize> = (0..workers.len()).collect();
-        let mut i = 0;
-        let embed_t0 = Instant::now();
-        loop {
-            while !cancelled && i < unique.len() && !free.is_empty() {
-                if cancel.load(Ordering::Relaxed) {
-                    cancelled = true;
-                    break;
-                }
-                let w = free.pop().unwrap();
-                let end = crate::batching::next_batch_end(&tokens, i, budget.load(Ordering::Relaxed), app.embed_batch_size);
-                let ids: Vec<usize> = unique[i..end].to_vec();
-                let tok: usize = tokens[i..end].iter().sum();
-                let texts: Vec<String> = ids.iter().map(|&k| chunks[k].embedding_input()).collect();
-                let (e, b) = (workers[w].clone(), budget.clone());
-                inflight.push(async move {
-                    let r = tokio::task::spawn_blocking(move || embed_split(&mut e.lock().unwrap(), &texts, &b)).await;
-                    (w, ids, tok, r)
-                });
-                i = end;
-            }
-            let Some((w, ids, tok, r)) = futures::StreamExt::next(&mut inflight).await else { break };
-            free.push(w);
-            let out = r??;
-            for (k, v) in ids.iter().zip(out) {
-                for &d in &dups[hashes[*k].as_str()] {
-                    pending.push(&chunks[d], &hashes[d], v.clone());
+    // Errors are collected, not returned: the writer must finish before the
+    // index lock is released, and its own error (e.g. disk full) is the cause
+    // when sending to it fails.
+    let embedded: Result<bool> = async {
+        // Reused chunks go straight to the writer.
+        for i in 0..chunks.len() {
+            if let Some(v) = vecs[i].take() {
+                pending.push(&chunks[i], &hashes[i], v);
+                if pending.len() >= FLUSH_ROWS {
+                    tx.send(std::mem::take(&mut pending)).await.map_err(|_| anyhow!("writer stopped"))?;
                 }
             }
-            rep.p.chunks_embedded += ids.len();
-            rep.tokens_done += tok;
-            report.chunks_embedded += ids.len();
-            rep.emit(false);
-            if pending.len() >= FLUSH_ROWS {
-                tx.send(std::mem::take(&mut pending)).await.map_err(|_| anyhow!("writer stopped"))?;
-            }
         }
-        report.timings.embed = embed_t0.elapsed().as_secs_f64();
+
+        // --- embed (length-sorted, token-budget batches) --------------------------
+        let max_len = embedder::max_length_for_chunk_size(chunk_size);
+        // Longest first: out-of-memory shows up immediately, and the token-based
+        // ETA is accurate from the start.
+        unique.sort_by_key(|&i| std::cmp::Reverse(chunks[i].text.len()));
+        let tokens: Vec<usize> =
+            unique.iter().map(|&i| crate::batching::est_tokens(chunks[i].text.len(), max_len)).collect();
+        rep.p.chunks_total = unique.len();
+        rep.tokens_total = tokens.iter().sum();
+
+        let mut cancelled = false;
+        if !unique.is_empty() {
+            let t_model = Instant::now();
+            rep.phase(Phase::LoadingModel, format!("loading {}", spec.id));
+            let gpu = !matches!(app.execution_provider, crate::ExecutionProvider::Cpu) && crate::runtime::gpu_available();
+            let low = app.low_impact();
+            let threads = app.intra_threads();
+            let n_workers = match app.embed_workers {
+                0 if gpu && !low => crate::batching::GPU_WORKERS,
+                0 => 1,
+                n => n.min(8),
+            };
+            let mut workers = Vec::with_capacity(n_workers);
+            for w in 0..n_workers {
+                let (model, ep, dir) = (cfg.embed_model.clone(), app.execution_provider, paths.models_dir());
+                let variant = cfg.model_variant(&app);
+                workers.push(
+                    tokio::task::spawn_blocking(move || embedder::cached_worker(&model, ep, &dir, max_len, variant, threads, w))
+                        .await??,
+                );
+            }
+            report.timings.load_model = t_model.elapsed().as_secs_f64();
+
+            // The budget is the total across workers: each in-flight batch gets its share.
+            let total_budget = match app.embed_token_budget {
+                0 if gpu && !low => crate::batching::GPU_TOKEN_BUDGET,
+                0 => crate::batching::CPU_TOKEN_BUDGET,
+                n => n,
+            };
+            let budget = Arc::new(std::sync::atomic::AtomicUsize::new((total_budget / n_workers).max(512)));
+            let reused_msg = (report.chunks_reused > 0).then(|| format!("{} chunks reused", report.chunks_reused));
+            rep.phase(Phase::Embedding, reused_msg);
+            rep.embed_start = Some(Instant::now());
+
+            // Up to `n_workers` batches in flight; each worker session is used by
+            // one batch at a time. Results are written as they complete.
+            let mut inflight = futures::stream::FuturesUnordered::new();
+            let mut free: Vec<usize> = (0..workers.len()).collect();
+            let mut i = 0;
+            let embed_t0 = Instant::now();
+            loop {
+                while !cancelled && i < unique.len() && !free.is_empty() {
+                    if cancel.load(Ordering::Relaxed) {
+                        cancelled = true;
+                        break;
+                    }
+                    let w = free.pop().unwrap();
+                    let end = crate::batching::next_batch_end(&tokens, i, budget.load(Ordering::Relaxed), app.embed_batch_size);
+                    let ids: Vec<usize> = unique[i..end].to_vec();
+                    let tok: usize = tokens[i..end].iter().sum();
+                    let texts: Vec<String> = ids.iter().map(|&k| chunks[k].embedding_input()).collect();
+                    let (e, b) = (workers[w].clone(), budget.clone());
+                    inflight.push(async move {
+                        let r = tokio::task::spawn_blocking(move || embed_split(&mut e.lock().unwrap(), &texts, &b)).await;
+                        (w, ids, tok, r)
+                    });
+                    i = end;
+                }
+                let Some((w, ids, tok, r)) = futures::StreamExt::next(&mut inflight).await else { break };
+                free.push(w);
+                let out = r??;
+                for (k, v) in ids.iter().zip(out) {
+                    for &d in &dups[hashes[*k].as_str()] {
+                        pending.push(&chunks[d], &hashes[d], v.clone());
+                    }
+                }
+                rep.p.chunks_embedded += ids.len();
+                rep.tokens_done += tok;
+                report.chunks_embedded += ids.len();
+                rep.emit(false);
+                if pending.len() >= FLUSH_ROWS {
+                    tx.send(std::mem::take(&mut pending)).await.map_err(|_| anyhow!("writer stopped"))?;
+                }
+            }
+            report.timings.embed = embed_t0.elapsed().as_secs_f64();
+        }
+        if !pending.is_empty() {
+            tx.send(pending).await.map_err(|_| anyhow!("writer stopped"))?;
+        }
+        Ok(cancelled)
     }
-    if !pending.is_empty() {
-        tx.send(pending).await.map_err(|_| anyhow!("writer stopped"))?;
-    }
+    .await;
     drop(tx);
-    let (_manifest, write_secs) = writer.await??;
+    let (manifest, write_secs) = writer.await??;
     report.timings.write = write_secs;
-    if cancelled {
+    if embedded? {
         // Keep what was written; complete files are in the manifest and the
         // rest will be redone on the next sync.
         bail!(Cancelled);
@@ -642,7 +688,7 @@ async fn sync_inner(
     // (potentially long) index phase.
     let rows_changed = chunks.len() + to_delete.len();
     drop(dups);
-    drop((chunks, hashes, unique, tokens, vecs));
+    drop((chunks, hashes, unique, vecs));
     rep.phase(Phase::BuildingIndex, "updating indexes".to_string());
     let t_index = Instant::now();
     report.timings.index_steps = store
@@ -653,7 +699,7 @@ async fn sync_inner(
         })
         .await?;
     report.timings.index = t_index.elapsed().as_secs_f64();
-    finish(paths, index_id, &store, report, rep).await
+    finish(paths, index_id, &store, manifest, report, rep).await
 }
 
 #[derive(Default)]
@@ -704,11 +750,16 @@ async fn finish(
     paths: &Paths,
     index_id: &str,
     store: &ChunkStore,
+    mut manifest: Manifest,
     mut report: SyncReport,
     rep: &mut Reporter,
 ) -> Result<SyncReport> {
     let total = store.count().await?;
     report.total_chunks = total;
+    if manifest.building {
+        manifest.building = false;
+        manifest.save(paths, index_id)?;
+    }
     report.duration_secs = rep.start.elapsed().as_secs_f64();
     let id = index_id.to_string();
     AppConfig::update(paths, move |c| {

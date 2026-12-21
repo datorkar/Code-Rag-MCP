@@ -94,7 +94,7 @@ The Tauri updater verifies every update against a public key built into release 
 | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | secret | its password |
 | `TAURI_UPDATER_PUBKEY` | variable | contents of the `.pub` file |
 
-Generate once with `npx tauri signer generate -w %USERPROFILE%\.tauri\local-code-rag.key` and keep the private key safe: every future release must be signed with it. The release job injects the public key with `tauri build --config release.conf.json` (`createUpdaterArtifacts: true`). Dev and CI builds have an empty `pubkey`, so updates are disabled there. Endpoint: `https://github.com/datorkar/Code-Rag-MCP/releases/latest/download/latest.json`.
+Generate once with `npx tauri signer generate -w %USERPROFILE%\.tauri\local-code-rag.key` and keep the private key safe: every future release must be signed with it. The release build injects the public key with `tauri build --config release.conf.json`. It runs npm and cargo code, so it never sees the private key: a separate `publish` job signs the finished installer (the key is only in that step's environment), checks the signature against the public key with `scripts/verify-update.mjs`, and creates the release. Actions are pinned to commit hashes in both workflows; bump the hash and the version comment together. Dev and CI builds have an empty `pubkey`, so updates are disabled there. Endpoint: `https://github.com/datorkar/Code-Rag-MCP/releases/latest/download/latest.json`.
 
 ## First-run setup
 
@@ -147,7 +147,7 @@ Environment variables: `LOCAL_CODE_RAG_HOME` (data dir), `LOCAL_CODE_RAG_WINML_D
 |---|---|---|
 | `list_indexes` | – | ids, names, roots, models, chunk counts, last update, status |
 | `search_index` | `index_id`, `query`, `limit` (6), `path_filter`, `extensions` | hybrid search (auto-syncs small changes first) |
-| `reindex_path` | `index_id`, `force_full` | manual sync |
+| `reindex_path` | `index_id` | manual incremental sync (full builds only run in the app) |
 
 Manual registration: `claude mcp add --transport stdio --scope user local-code-rag -- "<install dir>\rag-mcp.exe"`. The app's **Install to Claude Code** runs this (the `claude` CLI is resolved on `PATH` and started directly, without a shell).
 

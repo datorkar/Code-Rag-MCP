@@ -13,8 +13,9 @@ concurrency:
   group: release
   cancel-in-progress: false
 
+# Only the publish job may write (create the release).
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -28,7 +29,7 @@ jobs:
     outputs:
       tag: ${{ steps.v.outputs.tag }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - id: v
         env:
           GH_TOKEN: ${{ github.token }}
@@ -42,80 +43,122 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "Releasing $tag"
 
-  publish:
-    name: build + publish (windows)
+  # Runs third-party code (npm packages, cargo build scripts), so it gets neither
+  # the signing key nor a token that can write to the repository.
+  build:
+    name: build (windows)
     needs: version
     runs-on: windows-latest
-    # Signing key + updater public key live in this environment (see README "Updates").
+    # For the updater public key (a variable); no secret is referenced here.
     environment: release
     env:
-      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
       UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}
     steps:
-      - name: check signing setup
+      - name: check updater key
         shell: pwsh
         run: |
-          if (-not $env:TAURI_SIGNING_PRIVATE_KEY) { Write-Error "Secret TAURI_SIGNING_PRIVATE_KEY is missing in the 'release' environment."; exit 1 }
           if (-not $env:UPDATER_PUBKEY) { Write-Error "Variable TAURI_UPDATER_PUBKEY is missing in the 'release' environment."; exit 1 }
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
       # protoc for lance's build scripts (arduino/setup-protoc still runs on deprecated Node 20).
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
         with:
           tool: protoc
       # Restores develop's release-profile cache (same key as ci.yml's installer
       # job); never saves, so releases don't add another multi-GB copy.
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: windows-release
           save-if: false
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
-      - run: npm ci
-      # Release-only config: embed the updater public key and sign the installers.
-      - name: build (signed)
+      - run: npm ci --ignore-scripts
+      # Release-only config: embed the updater public key.
+      - name: build
         shell: pwsh
         run: |
-          $cfg = @{ bundle = @{ createUpdaterArtifacts = $true }; plugins = @{ updater = @{ pubkey = $env:UPDATER_PUBKEY } } }
+          $cfg = @{ plugins = @{ updater = @{ pubkey = $env:UPDATER_PUBKEY } } }
           $cfg | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8NoBOM release.conf.json
           npx tauri build --config release.conf.json
-      # Assets with stable names (no spaces) + latest.json for the in-app updater.
+      # Assets with stable names (no spaces).
       - name: collect assets
         shell: pwsh
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
         run: |
-          $tag = "${{ needs.version.outputs.tag }}"
-          $ver = $tag.TrimStart('v')
+          $ver = $env:TAG.TrimStart('v')
           New-Item -ItemType Directory -Force dist | Out-Null
           $exe = Get-ChildItem target/release/bundle/nsis/*-setup.exe | Select-Object -First 1
           $msi = Get-ChildItem target/release/bundle/msi/*.msi | Select-Object -First 1
-          $exeName = "LocalCodeRAG_${ver}_x64-setup.exe"
-          Copy-Item $exe.FullName "dist/$exeName"
-          Copy-Item "$($exe.FullName).sig" "dist/$exeName.sig"
+          Copy-Item $exe.FullName "dist/LocalCodeRAG_${ver}_x64-setup.exe"
           Copy-Item $msi.FullName "dist/LocalCodeRAG_${ver}_x64.msi"
-          $entry = [ordered]@{
-            signature = (Get-Content "$($exe.FullName).sig" -Raw).Trim()
-            url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$tag/$exeName"
-          }
-          $latest = [ordered]@{
-            version = $ver
-            notes = "https://github.com/$env:GITHUB_REPOSITORY/releases/tag/$tag"
-            pub_date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-            platforms = [ordered]@{ "windows-x86_64" = $entry; "windows-x86_64-nsis" = $entry }
-          }
-          $latest | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8NoBOM dist/latest.json
           # Stand-alone MCP server (for use without the app).
           New-Item -ItemType Directory -Force dist-mcp | Out-Null
           Copy-Item target/release/rag-mcp.exe dist-mcp/
           Copy-Item src-tauri/binaries/winml/*.dll dist-mcp/
-          Compress-Archive -Path dist-mcp/* -DestinationPath "dist/rag-mcp-$tag-windows-x64.zip"
+          Compress-Archive -Path dist-mcp/* -DestinationPath "dist/rag-mcp-$($env:TAG)-windows-x64.zip"
           Get-ChildItem dist
-      - uses: softprops/action-gh-release@v3
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          tag_name: ${{ needs.version.outputs.tag }}
-          name: Local Code RAG ${{ needs.version.outputs.tag }}
-          target_commitish: ${{ github.sha }}
-          generate_release_notes: true
-          fail_on_unmatched_files: true
-          files: dist/*
+          name: release-assets
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: sign + publish
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    # Signing key + updater public key live in this environment (see DEVELOPERS.md).
+    environment: release
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 22
+      - run: npm ci --ignore-scripts
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: release-assets
+          path: dist
+      # The only step that sees the signing key.
+      - name: sign installer
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "::error::Secret TAURI_SIGNING_PRIVATE_KEY is missing in the 'release' environment."; exit 1
+          fi
+          node_modules/.bin/tauri signer sign "dist/LocalCodeRAG_${TAG#v}_x64-setup.exe" > /dev/null
+      - name: verify signature + write latest.json
+        env:
+          UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}
+        run: |
+          exe="LocalCodeRAG_${TAG#v}_x64-setup.exe"
+          node scripts/verify-update.mjs "dist/$exe"
+          jq -n --arg version "${TAG#v}" --arg sig "$(cat "dist/$exe.sig")" \
+            --arg notes "https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG" \
+            --arg url "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$exe" \
+            --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            '{signature: $sig, url: $url} as $e
+             | {version: $version, notes: $notes, pub_date: $date,
+                platforms: {"windows-x86_64": $e, "windows-x86_64-nsis": $e}}' > dist/latest.json
+          ls -l dist
+      - name: publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Local Code RAG $TAG" --generate-notes

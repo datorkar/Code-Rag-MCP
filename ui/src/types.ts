@@ -24,6 +24,8 @@ export interface IndexConfig {
 export interface IndexInfo extends IndexConfig {
   status: IndexStatus;
   needs_rebuild: boolean;
+  /** The last full build did not finish. */
+  incomplete: boolean;
 }
 
 export interface SaveResult {

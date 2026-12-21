@@ -74,7 +74,7 @@ Per index (**Settings** on the card): the description shown to Claude, chunk siz
 Indexing a whole engine takes time, so a team can share it:
 
 - **Export** on an index card saves it as one compressed `.lcrag` file.
-- **Import** (header) loads someone's export against *your* copy of the source. Every piece of code is checked against your local files: anything missing or different is dropped and re-indexed, so an export can never inject code you don't have.
+- **Import** (header) loads someone's export against *your* copy of the source. Every piece of code is checked against your local files: anything missing or different is dropped and re-indexed, so an export can never inject code you don't have. The exporter's description is not imported; add your own under **Settings**, since Claude reads it.
 
 Exports contain source code. Only share them with people allowed to have that code (for Unreal Engine: other licensees, e.g. inside your studio).
 

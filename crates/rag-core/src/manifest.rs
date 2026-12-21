@@ -25,6 +25,17 @@ pub struct Manifest {
     /// Hashes of licence headers shared by many files (see `boilerplate`);
     /// detected on full rebuilds, reused by incremental syncs.
     pub boilerplate: Vec<String>,
+    /// A full build started but has not finished (cancelled, failed or killed):
+    /// the table only holds part of the files. The next sync resumes it.
+    pub building: bool,
+}
+
+/// The small part of a manifest that status checks need.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ManifestState {
+    pub fingerprint: String,
+    pub building: bool,
 }
 
 impl Manifest {
@@ -39,33 +50,27 @@ impl Manifest {
         }
     }
 
-    /// Only the stored fingerprint (status checks poll this). Cached by file
+    /// Only the stored state (status checks poll this). Cached by file
     /// size + mtime so large manifests are not re-parsed every poll.
-    pub fn load_fingerprint(paths: &Paths, index_id: &str) -> String {
+    pub fn load_state(paths: &Paths, index_id: &str) -> ManifestState {
         use std::sync::{Mutex, OnceLock};
         type Key = (std::time::SystemTime, u64);
-        static CACHE: OnceLock<Mutex<std::collections::HashMap<std::path::PathBuf, (Key, String)>>> = OnceLock::new();
-        #[derive(Deserialize, Default)]
-        #[serde(default)]
-        struct FpOnly {
-            fingerprint: String,
-        }
+        static CACHE: OnceLock<Mutex<std::collections::HashMap<std::path::PathBuf, (Key, ManifestState)>>> = OnceLock::new();
         let file = paths.manifest_file(index_id);
-        let Ok(meta) = std::fs::metadata(&file) else { return String::new() };
+        let Ok(meta) = std::fs::metadata(&file) else { return ManifestState::default() };
         let key = (meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.len());
         let cache = CACHE.get_or_init(Default::default);
-        if let Some((k, fp)) = cache.lock().unwrap().get(&file) {
+        if let Some((k, state)) = cache.lock().unwrap().get(&file) {
             if *k == key {
-                return fp.clone();
+                return state.clone();
             }
         }
-        let fp = std::fs::read(&file)
+        let state = std::fs::read(&file)
             .ok()
-            .and_then(|b| serde_json::from_slice::<FpOnly>(&b).ok())
-            .map(|m| m.fingerprint)
+            .and_then(|b| serde_json::from_slice::<ManifestState>(&b).ok())
             .unwrap_or_default();
-        cache.lock().unwrap().insert(file, (key, fp.clone()));
-        fp
+        cache.lock().unwrap().insert(file, (key, state.clone()));
+        state
     }
 
     pub fn save(&self, paths: &Paths, index_id: &str) -> Result<()> {

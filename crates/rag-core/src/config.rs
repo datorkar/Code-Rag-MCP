@@ -102,7 +102,7 @@ pub struct AppConfig {
     /// Hybrid candidates fetched per search before reranking.
     pub rerank_candidates: usize,
     /// Searches only auto-sync when at most this many files changed; larger
-    /// updates (and full builds) are left to the GUI / `reindex_path`.
+    /// updates (and full builds) are left to the GUI.
     pub auto_sync_max_files: usize,
     /// Results are trimmed to this many lines around the best-matching region.
     pub snippet_max_lines: usize,
@@ -211,6 +211,9 @@ impl IndexConfig {
         if !self.id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
             bail!("index id '{}' may only contain [A-Za-z0-9_-]", self.id);
         }
+        if is_reserved_name(&self.id) {
+            bail!("'{}' is a reserved file name on Windows; choose another index id", self.id);
+        }
         if self.name.trim().is_empty() {
             self.name = self.id.clone();
         }
@@ -277,6 +280,22 @@ impl IndexConfig {
         }
     }
 
+    /// The settings the stored chunks were built with, taken from the index's
+    /// manifest fingerprint: vectors only match queries embedded by the same
+    /// model. `None` for a fingerprint of an older index layout.
+    pub fn as_built(&self, fingerprint: &str) -> Option<IndexConfig> {
+        let mut parts = fingerprint.split('|');
+        if parts.next() != Some("v3") {
+            return None;
+        }
+        let mut ix = self.clone();
+        ix.embed_model = parts.next()?.to_string();
+        ix.chunk_size = parts.next()?.parse().ok()?;
+        ix.chunk_overlap = parts.next()?.parse().ok()?;
+        ix.precision = if parts.any(|p| p == "int8") { Precision::Int8 } else { Precision::Standard };
+        Some(ix)
+    }
+
     /// Settings that invalidate every stored chunk when changed.
     pub fn fingerprint(&self) -> String {
         // `v2`: chunks table gained `text_hash` (embedding cache).
@@ -289,6 +308,13 @@ impl IndexConfig {
         let dp = if crate::embedder::has_v3_doc_prefix(&self.embed_model) { "|dp" } else { "" };
         format!("v3|{}|{}|{}{class}{dp}", self.embed_model, self.chunk_size, self.chunk_overlap)
     }
+}
+
+/// Windows device names: files called `nul.json` etc. are not real files.
+fn is_reserved_name(id: &str) -> bool {
+    let id = id.to_ascii_lowercase();
+    let numbered = |p: &str| id.strip_prefix(p).is_some_and(|n| n.len() == 1 && n.chars().all(|c| c.is_ascii_digit()));
+    matches!(id.as_str(), "con" | "prn" | "aux" | "nul") || numbered("com") || numbered("lpt")
 }
 
 pub fn slugify(s: &str) -> String {
@@ -323,7 +349,7 @@ impl AppConfig {
     /// Read-modify-write under a cross-process lock so the GUI and the MCP
     /// server never clobber each other's edits.
     pub fn update<T>(paths: &Paths, f: impl FnOnce(&mut AppConfig) -> Result<T>) -> Result<T> {
-        let _guard = FileLock::exclusive_blocking(&paths.lock_file("config"))?;
+        let _guard = FileLock::exclusive_blocking(&paths.config_lock())?;
         let mut cfg = Self::load(paths)?;
         let out = f(&mut cfg)?;
         cfg.save(paths)?;
@@ -365,6 +391,14 @@ impl AppConfig {
 
     pub fn index(&self, id: &str) -> Option<&IndexConfig> {
         self.indexes.iter().find(|i| i.id == id)
+    }
+
+    /// Ids name files, so on Windows `Foo` and `foo` would share them.
+    pub fn check_id_case(&self, id: &str) -> Result<()> {
+        if let Some(other) = self.indexes.iter().find(|i| i.id != id && i.id.eq_ignore_ascii_case(id)) {
+            bail!("an index with id '{}' already exists", other.id);
+        }
+        Ok(())
     }
 
     pub fn index_mut(&mut self, id: &str) -> Option<&mut IndexConfig> {

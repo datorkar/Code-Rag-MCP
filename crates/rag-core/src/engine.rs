@@ -32,6 +32,8 @@ pub struct IndexInfo {
     pub status: IndexStatus,
     /// Settings changed since the last build (model / chunking) -> full rebuild needed.
     pub needs_rebuild: bool,
+    /// The last full build did not finish; only part of the files is searchable.
+    pub incomplete: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -76,21 +78,24 @@ impl Engine {
         })
     }
 
-    pub fn status(&self, ix: &IndexConfig) -> (IndexStatus, bool) {
+    /// `(status, needs_rebuild, incomplete)`.
+    pub fn status(&self, ix: &IndexConfig) -> (IndexStatus, bool, bool) {
         let lock = self.paths.lock_file(&ix.id);
-        let busy = matches!(FileLock::try_exclusive(&lock), Ok(None));
-        let manifest_fp = Manifest::load_fingerprint(&self.paths, &ix.id);
-        let needs_rebuild = ix.last_indexed_at.is_some() && manifest_fp != ix.fingerprint();
+        // Syncs lock exclusively; searches share the lock and are not "indexing".
+        let busy = matches!(FileLock::try_shared(&lock), Ok(None));
+        let state = Manifest::load_state(&self.paths, &ix.id);
+        let needs_rebuild = ix.last_indexed_at.is_some() && state.fingerprint != ix.fingerprint();
+        let incomplete = state.building && !busy;
         let status = if busy {
             IndexStatus::Indexing
         } else if ix.last_indexed_at.is_none() {
             IndexStatus::NeverIndexed
-        } else if needs_rebuild || (ix.auto_update_cooldown_hours > 0.0 && ix.is_stale(Utc::now())) {
+        } else if needs_rebuild || incomplete || (ix.auto_update_cooldown_hours > 0.0 && ix.is_stale(Utc::now())) {
             IndexStatus::Stale
         } else {
             IndexStatus::Ready
         };
-        (status, needs_rebuild)
+        (status, needs_rebuild, incomplete)
     }
 
     pub fn list(&self) -> Result<Vec<IndexInfo>> {
@@ -99,8 +104,8 @@ impl Engine {
             .indexes
             .into_iter()
             .map(|config| {
-                let (status, needs_rebuild) = self.status(&config);
-                IndexInfo { config, status, needs_rebuild }
+                let (status, needs_rebuild, incomplete) = self.status(&config);
+                IndexInfo { config, status, needs_rebuild, incomplete }
             })
             .collect())
     }
@@ -129,6 +134,7 @@ impl Engine {
             if lookup != ix.id && cfg.index(&ix.id).is_some() {
                 bail!("an index with id '{}' already exists", ix.id);
             }
+            cfg.check_id_case(&ix.id)?;
             match cfg.index_mut(&lookup) {
                 Some(existing) => {
                     if lookup != ix.id {
@@ -208,7 +214,7 @@ impl Engine {
                 Err(e) if e.is::<SyncTooLarge>() => {
                     notes.push(format!(
                         "index not auto-updated: {e}; results may be out of date. \
-                         Ask the user to run \"Index now\" in the Local Code RAG app, or call reindex_path."
+                         Ask the user to run \"Index now\" in the Local Code RAG app."
                     ));
                 }
                 Err(e) => {
@@ -229,6 +235,23 @@ impl Engine {
         let Some(store) = ChunkStore::open(&conn, id).await? else {
             bail!("index '{id}' has not been built yet; run reindex first");
         };
+        // Embed the query with the model the stored vectors came from, not with
+        // settings that were changed but not rebuilt yet.
+        let state = Manifest::load_state(&self.paths, id);
+        let mut ix = ix;
+        if !state.fingerprint.is_empty() && state.fingerprint != ix.fingerprint() {
+            ix = ix.as_built(&state.fingerprint).ok_or_else(|| {
+                anyhow!("index '{id}' was built by an older version; ask the user to run \"Full rebuild\" in the Local Code RAG app")
+            })?;
+            notes.push("the index settings changed after it was built; results use the old index until the user rebuilds it".into());
+        }
+        if state.building && _guard.is_some() {
+            notes.push(
+                "the last full build of this index was interrupted, so results are incomplete. \
+                 Ask the user to run \"Index now\" in the Local Code RAG app."
+                    .into(),
+            );
+        }
         let emb = {
             let (model, ep, dir) = (ix.embed_model.clone(), app.execution_provider, self.paths.models_dir());
             let chunk_size = embedder::model_spec(&ix.embed_model)
@@ -243,7 +266,7 @@ impl Engine {
         let vector = tokio::task::spawn_blocking(move || emb.lock().unwrap().embed_query(&q)).await??;
         let limit = limit.clamp(1, 50);
         let candidates = if app.reranker_model.is_some() { limit.max(app.rerank_candidates) } else { limit };
-        let sql = filter.to_sql();
+        let sql = filter.to_sql(&ix.root_path);
         let mut hits = store.search(query, &vector, candidates, sql.as_deref()).await?;
 
         if let Some(model) = app.reranker_model.clone().filter(|_| hits.len() > 1) {
@@ -314,10 +337,17 @@ pub struct SearchFilter {
 
 impl SearchFilter {
     /// SQL predicate for LanceDB, or `None` when unrestricted.
-    pub fn to_sql(&self) -> Option<String> {
+    /// Paths match case-insensitively; an absolute path inside `root` works too.
+    pub fn to_sql(&self, root: &str) -> Option<String> {
         let mut parts = Vec::new();
         if let Some(g) = self.path_glob.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
-            let g = g.replace('\\', "/");
+            let g = g.replace('\\', "/").to_lowercase();
+            let root = root.replace('\\', "/").to_lowercase();
+            let root = root.trim_end_matches('/');
+            let g = match g.strip_prefix(root) {
+                Some(rest) if !root.is_empty() && (rest.is_empty() || rest.starts_with('/')) => rest,
+                _ => g.as_str(),
+            };
             let g = g.trim_start_matches("./").trim_start_matches('/');
             let has_wild = g.contains(['*', '?']);
             let mut like = String::new();
@@ -331,6 +361,11 @@ impl SearchFilter {
                         like.push('%');
                     }
                     '?' => like.push('_'),
+                    // Literal in file names, wildcards in LIKE.
+                    '_' | '%' => {
+                        like.push('\\');
+                        like.push(c);
+                    }
                     '\'' => like.push_str("''"),
                     c => like.push(c),
                 }
@@ -338,7 +373,9 @@ impl SearchFilter {
             if !has_wild {
                 like = format!("{}%", like.trim_end_matches('/'));
             }
-            parts.push(format!("path LIKE '{like}'"));
+            if like != "%" {
+                parts.push(format!("lower(path) LIKE '{like}'"));
+            }
         }
         let exts: Vec<String> = self
             .extensions
@@ -401,10 +438,13 @@ mod search_tests {
             path_glob: (!g.is_empty()).then(|| g.to_string()),
             extensions: e.iter().map(|s| s.to_string()).collect(),
         }
-        .to_sql();
+        .to_sql(r"D:\Proj");
         assert_eq!(f("", &[]), None);
-        assert_eq!(f("Runtime/Engine", &[]).unwrap(), "path LIKE 'Runtime/Engine%'");
-        assert_eq!(f("Runtime/**/*.cpp", &[]).unwrap(), "path LIKE 'Runtime/%/%.cpp'");
+        assert_eq!(f("Runtime/Engine", &[]).unwrap(), "lower(path) LIKE 'runtime/engine%'");
+        assert_eq!(f(r"d:\proj\Runtime\My_Dir", &[]).unwrap(), r"lower(path) LIKE 'runtime/my\_dir%'");
+        assert_eq!(f("D:/Proj", &[]), None);
+        assert_eq!(f("**", &[]), None);
+        assert_eq!(f("Runtime/**/*.cpp", &[]).unwrap(), "lower(path) LIKE 'runtime/%/%.cpp'");
         assert_eq!(f("", &[".h", "CPP"]).unwrap(), "(lower(path) LIKE '%.h' OR lower(path) LIKE '%.cpp')");
         assert!(f("it's", &[]).unwrap().contains("it''s"));
         assert_eq!(f("", &["h; DROP"]), None);
