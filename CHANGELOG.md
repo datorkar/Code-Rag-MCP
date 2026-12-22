@@ -2,7 +2,7 @@
 
 What changed for users in each version. The section of a version becomes its GitHub release notes, so every version needs one.
 
-## Unreleased
+## 0.3.0 - 2026-12-22
 
 ### New
 - **Connect agents** replaces *Install to Claude Code*. It finds the coding agents on your PC and connects them with one click: Claude Code, GitHub Copilot, OpenAI Codex, Cursor, Google Antigravity, Gemini Code Assist, OpenCode, JetBrains Junie, Visual Studio, Windsurf / Devin Desktop and Claude Desktop.
