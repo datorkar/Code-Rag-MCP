@@ -1,0 +1,104 @@
+# Changelog
+
+What changed for users in each version. The section of a version becomes its GitHub release notes, so every version needs one.
+
+## 0.2.0 - 2026-12-22
+
+### New
+- **Test search** (on each index card, in the header, or Ctrl+F): shows the results Claude gets, with path and file type filters.
+- **Add index** counts the matching files and their size while you edit the settings.
+- **Model downloads show progress.** The reranker is downloaded after a build, instead of during Claude's first search.
+- **Builds keep the PC awake** and run one at a time; others wait as "queued".
+- **Closing the app during a build asks first.** A stopped build continues with *Index now*.
+
+### Changed
+- **Searches answer right away** and pick up changed files in the background. Very recent edits may only show up in the next search.
+- New indexes look for changes at most every 5 minutes (was 24 hours). Existing indexes keep their setting; change it under *Settings → Advanced* on the card.
+- Precision, chunk size and cooldown moved under *Advanced*. Full rebuild, Export and Delete moved into the "⋯" menu.
+- The app window and the search server no longer wait for GPU setup when starting.
+- When too many files changed for a background update, the search server waits before checking again instead of rescanning on every search.
+- Saving progress during large builds takes less time.
+- `list_indexes` and `search_index` are marked as read-only tools for Claude.
+- The AGENTS.md text covers path and file type filters. Copy it into your projects again to get this.
+
+### Fixed
+- Results from files edited since indexing show the current line numbers, or are marked as outdated if that code is gone.
+- Esc no longer discards what you entered in a dialog without asking.
+- The default chunk size now fits the default model.
+- Several first searches at once load the model only once.
+- A failed import no longer leaves data behind.
+- Installing an update waits for running imports, exports and deletions.
+- "x min ago" on the cards stays up to date.
+- Dialogs work better with the keyboard and screen readers.
+- "Run setup again" keeps your current choices.
+
+Restart Claude Code after updating, so it uses the new search server.
+
+## 0.1.5 - 2026-12-22
+
+### Fixed
+- **A full rebuild no longer wipes the index** when the source folder or drive isn't available.
+- **Interrupted builds** are marked "Incomplete", Claude is told that results are partial, and *Index now* continues where the build stopped.
+- Changing the model with *Save only* no longer breaks searches: they use the old index until you rebuild.
+- An index with the ID `config` no longer hangs. IDs that differ only in upper/lower case, and names reserved by Windows, are rejected.
+- Path filters without matches return no results instead of an error. They also ignore upper/lower case and accept full paths.
+- Indexes no longer keep growing after many small updates.
+- *Cancel* works while a build waits for another one, and searches no longer show an index as "Indexing".
+- Files that can't be read are retried next time instead of being counted as indexed, and errors such as a full disk are reported.
+- AMD integrated graphics and Intel Arc cards are recognised correctly.
+- The "UE Engine runtime only" preset includes the runtime plugins.
+
+### Security
+- The key that signs updates is only available to a separate signing step, and every installer's signature is checked before publishing.
+- Importing an index drops the exporter's description, because Claude reads it.
+- Claude can no longer start a full rebuild through `reindex_path`.
+- Updated libraries with known security issues.
+
+## 0.1.4 - 2026-12-04
+
+### New
+- **Include folders:** choose which folders to index instead of only excluding some. Supports patterns such as `Plugins/**/Source`, and *Add folder…* picks one inside the root.
+- Presets for Unreal Engine, engine runtime only, Unreal projects and project plugins.
+- Changing the folders doesn't need a rebuild; the next update adds or removes files.
+- `list_indexes` shows the included folders to Claude.
+
+## 0.1.3 - 2026-11-28
+
+### New
+- **Setup on first launch:** detects your CPU, memory and GPU, downloads GPU providers, recommends a model and settings that fit, and connects Claude Code. Run it again from *Settings*.
+- New README for users. Build and technical information moved to `DEVELOPERS.md`.
+
+### Fixed
+- Updates install while Claude Code is open and still using the search server.
+- A failed update download can be retried.
+- Downloading GPU providers no longer blocks updates or keeps models loaded.
+
+## 0.1.2 - 2026-11-27
+
+### New
+- **Updates inside the app:** a daily check (can be turned off) and *Check now* in *Settings*, with *Install & restart* in a banner. Updates are signed and verified before installing.
+
+### Changed
+- Model downloads use the Windows certificate store, so they work on company networks that inspect secure traffic.
+
+Versions before this one can't update themselves: download the installer below.
+
+## 0.1.1 - 2026-11-23
+
+No changes to the app. This release only updates how it is built and published.
+
+## 0.1.0 - 2026-11-23
+
+First release: private, local code search for Claude Code.
+
+### Features
+- **Desktop app** to add folders, build indexes, follow progress and connect Claude Code.
+- **Search server for Claude Code** with `list_indexes`, `search_index` and `reindex_path`.
+- **Search by meaning and by name**, with a reranker for better ordering, path and file type filters, and the enclosing class or function on each result.
+- **Incremental updates:** only changed files are processed, and small changes are picked up when Claude searches.
+- **GPU support through Windows ML**, with optional providers for NVIDIA, AMD, Intel and Qualcomm. Falls back to DirectML or the CPU.
+- **Choice of embedding models**, with Standard or INT8 precision per index.
+- **Resource modes** (Auto, Low, Max) to keep laptops responsive while indexing.
+- **Export and import** indexes as `.lcrag` files; imported code is checked against your own copy of the source.
+- **Presets** for Unreal projects and engine source. `.gitignore` is respected, and licence headers repeated across files are skipped.
+- **AGENTS.md text** per index, to paste into your projects.

@@ -1,7 +1,8 @@
 name: Release
 
 # Every push to main publishes a GitHub Release v<version>, where <version> is
-# "version" in src-tauri/tauri.conf.json. Bump it on develop before merging.
+# "version" in src-tauri/tauri.conf.json, with that version's section of
+# CHANGELOG.md as release notes. Update both on develop before merging.
 # Tests are not repeated here: main only receives commits CI already tested on develop.
 on:
   push:
@@ -40,6 +41,7 @@ jobs:
             echo "::error::Release $tag already exists. Bump \"version\" in src-tauri/tauri.conf.json on develop, then merge to main again."
             exit 1
           fi
+          node scripts/release-notes.mjs "$version"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "Releasing $tag"
 
@@ -160,5 +162,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          node scripts/release-notes.mjs "${TAG#v}" > notes.md
           gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "Local Code RAG $TAG" --generate-notes
+            --title "Local Code RAG $TAG" --notes-file notes.md

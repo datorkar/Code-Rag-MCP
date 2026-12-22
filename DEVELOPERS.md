@@ -76,13 +76,13 @@ The ignored e2e tests cover indexing + incremental sync, FP16 vs FP32, INT8, exp
 
 - **`develop`** is the working branch. `ci.yml` runs on pushes to `develop` and `claude/**`, on PRs and manually: hakari check + tests on Linux (sccache) and Windows (Windows ML, `rust-cache` of `target/`), plus a Windows installer as a build artifact.
 - **`main`** is release-only. `release.yml` runs on every push to `main`:
-  1. reads `version` from `src-tauri/tauri.conf.json` and stops if release `v<version>` already exists,
+  1. reads `version` from `src-tauri/tauri.conf.json` and stops if release `v<version>` already exists or `CHANGELOG.md` has no section for it,
   2. builds the signed installer (no tests: `main` only receives commits CI already tested on `develop`),
-  3. publishes GitHub Release `v<version>`: `LocalCodeRAG_<ver>_x64-setup.exe` + `.sig`, `.msi`, `latest.json` (for the updater) and `rag-mcp-v<ver>-windows-x64.zip`, with generated notes.
+  3. publishes GitHub Release `v<version>`: `LocalCodeRAG_<ver>_x64-setup.exe` + `.sig`, `.msi`, `latest.json` (for the updater) and `rag-mcp-v<ver>-windows-x64.zip`, with the version's `CHANGELOG.md` section as release notes.
 
 **Build cache:** only `develop` writes caches (one per build type: Windows tests, Windows release build, Linux sccache), which keeps the total within GitHub's 10 GB per-repository limit so nothing gets evicted. `release.yml` restores the `windows-release` cache that `develop`'s installer job saves; GitHub only lets other branches read caches from the **default branch**, so `develop` must be the repository's default branch (Settings → General → Default branch). Caching only the big crates (LanceDB, DataFusion, …) isn't possible: Cargo rebuilds everything that depends on a missing crate, and those big crates depend on the small ones.
 
-**To release:** bump the version in `Cargo.toml` (`[workspace.package]`), `src-tauri/tauri.conf.json` and `package.json` on `develop`, wait for CI to pass, then merge (fast-forward) into `main`.
+**To release:** bump the version in `Cargo.toml` (`[workspace.package]`), `src-tauri/tauri.conf.json` and `package.json` on `develop`, add a `## <version> - <date>` section to `CHANGELOG.md` (new features, changes and fixes in user terms; preview with `node scripts/release-notes.mjs`), wait for CI to pass, then merge (fast-forward) into `main`.
 
 ### Updater signing
 
