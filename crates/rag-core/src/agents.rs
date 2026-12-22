@@ -44,20 +44,23 @@ struct Agent {
 }
 
 /// Most used first (Stack Overflow Developer Survey 2026), then the ones
-/// common in game development.
+/// common in game development. Ids stay the same when a product is renamed.
 const AGENTS: &[Agent] = &[
     Agent { id: "claude-code", name: "Claude Code", covers: "Terminal, IDE extensions and desktop app", reload: "Restart Claude Code sessions", format: Format::ClaudeCli },
     Agent { id: "copilot", name: "GitHub Copilot", covers: "VS Code and Copilot CLI", reload: "Restart VS Code or Copilot CLI", format: Format::Copilot },
     Agent { id: "codex", name: "OpenAI Codex", covers: "CLI, IDE extension and ChatGPT desktop app", reload: "Restart Codex", format: Format::CodexToml },
-    Agent { id: "cursor", name: "Cursor", covers: "All projects", reload: "Restart Cursor", format: Format::McpServers },
+    Agent { id: "cursor", name: "Grok Build (Cursor)", covers: "Desktop app and terminal", reload: "Restart Grok Build", format: Format::McpServers },
     Agent { id: "antigravity", name: "Google Antigravity", covers: "IDE and CLI", reload: "Restart Antigravity", format: Format::McpServers },
-    Agent { id: "gemini", name: "Gemini Code Assist", covers: "VS Code agent mode and Gemini CLI", reload: "Restart VS Code or Gemini CLI", format: Format::McpServers },
+    Agent { id: "gemini", name: "Gemini Code Assist", covers: "Being retired by Google; replaced by Antigravity", reload: "Restart VS Code or Gemini CLI", format: Format::McpServers },
     Agent { id: "opencode", name: "OpenCode", covers: "All projects", reload: "Restart OpenCode", format: Format::OpenCode },
-    Agent { id: "junie", name: "JetBrains Junie", covers: "Rider, CLion and other JetBrains IDEs", reload: "Restart the IDE or Junie CLI", format: Format::McpServers },
+    Agent { id: "junie", name: "JetBrains Air / Junie", covers: "Agents in Rider, CLion and other JetBrains IDEs", reload: "Start a new session in Air or Junie CLI", format: Format::McpServers },
     Agent { id: "visual-studio", name: "Visual Studio", covers: "GitHub Copilot in Visual Studio 2022 and 2026", reload: "Restart Visual Studio, then enable the tools in Copilot Chat", format: Format::Servers },
-    Agent { id: "windsurf", name: "Windsurf / Devin Desktop", covers: "Desktop and Devin CLI", reload: "Restart the app", format: Format::McpServers },
+    Agent { id: "windsurf", name: "Devin Desktop (Windsurf)", covers: "Desktop app and Devin CLI", reload: "Restart the app", format: Format::McpServers },
     Agent { id: "claude-desktop", name: "Claude Desktop", covers: "Chat app", reload: "Quit Claude Desktop from the tray and start it again", format: Format::McpServers },
 ];
+
+/// No longer sold; companies with a running subscription can still use them.
+const RETIRED: &[&str] = &["gemini"];
 
 fn agent(id: &str) -> Result<&'static Agent> {
     AGENTS.iter().find(|a| a.id == id).ok_or_else(|| anyhow!("unknown agent '{id}'"))
@@ -160,7 +163,9 @@ impl AgentEnv {
             "cursor" => vec![h.join(".cursor").join("mcp.json")],
             "antigravity" => vec![h.join(".gemini").join("config").join("mcp_config.json")],
             "gemini" => vec![h.join(".gemini").join("settings.json")],
-            "junie" => vec![h.join(".junie").join("mcp").join("mcp.json")],
+            // Air passes its servers to every agent it runs; Junie CLI only reads
+            // its own file. Junie uses the latter when both have our server.
+            "junie" => [".jetbrains", ".junie"].iter().map(|d| h.join(d).join("mcp").join("mcp.json")).collect(),
             "visual-studio" => vec![h.join(".mcp.json")],
             "opencode" => {
                 let d = self.opencode_dir();
@@ -200,7 +205,7 @@ impl AgentEnv {
             }
             "gemini" => self.find("gemini").is_some() || self.files(a)[0].is_file(),
             "opencode" => self.find("opencode").is_some() || self.opencode_dir().is_dir(),
-            "junie" => h.join(".junie").is_dir() || self.config.join("JetBrains").is_dir(),
+            "junie" => [".jetbrains", ".junie"].iter().any(|d| h.join(d).is_dir()) || self.config.join("JetBrains").is_dir(),
             // One folder per installed version ("17.0_1a2b3c4d").
             "visual-studio" => std::fs::read_dir(self.local.join("Microsoft").join("VisualStudio"))
                 .into_iter()
@@ -216,10 +221,13 @@ impl AgentEnv {
         }
     }
 
-    /// Every supported agent, installed ones first.
+    /// Every supported agent, installed ones first. Retired ones are only
+    /// listed when they are still installed.
     pub fn list(&self, exe: &Path) -> Vec<AgentInfo> {
+        let in_use = |i: &AgentInfo| i.detected || i.status != AgentStatus::NotConnected;
         let mut v: Vec<_> = AGENTS.iter().map(|a| self.info(a, exe)).collect();
-        v.sort_by_key(|i| !(i.detected || i.status != AgentStatus::NotConnected));
+        v.retain(|i| in_use(i) || !RETIRED.contains(&i.id.as_str()));
+        v.sort_by_key(|i| !in_use(i));
         v
     }
 
@@ -517,7 +525,9 @@ mod tests {
             env.connect(a.id, &exe).unwrap();
             assert_eq!(status(), AgentStatus::Connected, "{}", a.id);
             // What is written equals the text shown for doing it by hand.
-            assert_eq!(std::fs::read_to_string(&env.files(a)[0]).unwrap(), manual(a, &exe), "{}", a.id);
+            for f in env.files(a) {
+                assert_eq!(std::fs::read_to_string(f).unwrap(), manual(a, &exe), "{}", a.id);
+            }
             assert_eq!(env.info(a, Path::new("/moved/rag-mcp")).status, AgentStatus::Outdated);
             env.connect(a.id, &exe).unwrap();
             env.disconnect(a.id).unwrap();
@@ -621,7 +631,23 @@ mod tests {
         let (_d, env, exe) = env();
         std::fs::create_dir_all(env.local.join("Microsoft/VisualStudio/18.0_ab12")).unwrap();
         let l = env.list(&exe);
-        assert_eq!((l.len(), l[0].id.as_str(), l[1].id.as_str()), (AGENTS.len(), "visual-studio", "claude-code"));
+        assert_eq!((l[0].id.as_str(), l[1].id.as_str()), ("visual-studio", "claude-code"));
+        assert!(l.len() == AGENTS.len() - 1 && l.iter().all(|i| i.id != "gemini"), "retired and not installed");
+        put(env.home.join(".gemini/settings.json"), "{}");
+        assert_eq!(env.list(&exe)[0].id, "gemini");
+    }
+
+    /// 0.3.0 only wrote Junie's own file.
+    #[test]
+    fn junie_connections_are_extended_to_air() {
+        let (_d, env, exe) = env();
+        let a = agent("junie").unwrap();
+        let old = put(env.home.join(".junie/mcp/mcp.json"), &manual(a, &exe));
+        assert_eq!(env.info(a, &exe).status, AgentStatus::Outdated);
+        env.connect("junie", &exe).unwrap();
+        assert_eq!(env.info(a, &exe).status, AgentStatus::Connected);
+        assert_eq!(std::fs::read_to_string(old).unwrap(), manual(a, &exe));
+        assert!(env.home.join(".jetbrains/mcp/mcp.json").is_file());
     }
 
     #[cfg(unix)]

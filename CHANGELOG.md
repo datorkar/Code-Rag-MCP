@@ -2,6 +2,13 @@
 
 What changed for users in each version. The section of a version becomes its GitHub release notes, so every version needs one.
 
+## 0.3.1 - 2026-12-22
+
+### Changed
+- Renamed products show their new names under **Connect agents**: *Grok Build* (formerly Cursor) and *Devin Desktop* (formerly Windsurf). Existing connections keep working.
+- **JetBrains Air:** connecting now covers all agents that run in Air, not only Junie. If you connected Junie with 0.3.0, press *Update* once.
+- *Gemini Code Assist* is only listed when it's still installed, because Google is retiring it. Use Google Antigravity instead.
+
 ## 0.3.0 - 2026-12-22
 
 ### New

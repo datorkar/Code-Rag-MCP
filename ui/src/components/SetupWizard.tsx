@@ -140,7 +140,7 @@ export function SetupWizard({
               <ol className="list-decimal space-y-1 pl-5 text-zinc-400">
                 <li>Check your hardware and enable GPU acceleration.</li>
                 <li>Pick an embedding model that suits it.</li>
-                <li>Connect the search tool to your coding agents, such as Claude Code, Copilot, Codex or Cursor.</li>
+                <li>Connect the search tool to your coding agents, such as Claude Code, GitHub Copilot or Codex.</li>
               </ol>
               <p className="text-xs text-zinc-500">You can change everything later in Settings and the GPU dialog.</p>
             </div>

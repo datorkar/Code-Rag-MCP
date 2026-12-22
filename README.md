@@ -1,6 +1,6 @@
 # Local Code RAG
 
-Fast, private semantic code search for **AI coding agents** such as Claude Code, GitHub Copilot, Codex and Cursor. Point it at your folders (an Unreal project, the engine source, any codebase), and your agent can search them by meaning and by name instead of grepping through millions of lines. Indexing and search run on your own GPU or CPU, and the index stays on your PC. The agent only receives the excerpts it searches for.
+Fast, private semantic code search for **AI coding agents** such as Claude Code, GitHub Copilot, Codex and Grok Build (formerly Cursor). Point it at your folders (an Unreal project, the engine source, any codebase), and your agent can search them by meaning and by name instead of grepping through millions of lines. Indexing and search run on your own GPU or CPU, and the index stays on your PC. The agent only receives the excerpts it searches for.
 
 > Building it yourself or contributing? See [DEVELOPERS.md](DEVELOPERS.md).
 
@@ -44,14 +44,15 @@ On first launch a short **setup** walks you through it: it detects your CPU, mem
 | **Claude Code** | Terminal, IDE extensions, desktop app |
 | **GitHub Copilot** | VS Code, Copilot CLI |
 | **OpenAI Codex** | CLI, IDE extension, ChatGPT desktop app |
-| **Cursor** | |
+| **Grok Build** (formerly Cursor) | Desktop app, terminal |
 | **Google Antigravity** | IDE, CLI |
-| **Gemini Code Assist** | VS Code agent mode, Gemini CLI |
 | **OpenCode** | |
-| **JetBrains Junie** | Rider, CLion and other JetBrains IDEs |
+| **JetBrains Air / Junie** | Agents in Rider, CLion and other JetBrains IDEs, Junie CLI |
 | **Visual Studio** | GitHub Copilot in Visual Studio 2022 and 2026 |
-| **Windsurf / Devin Desktop** | Devin CLI |
+| **Devin Desktop** (formerly Windsurf) | Devin CLI |
 | **Claude Desktop** | |
+
+Gemini Code Assist and Gemini CLI are being retired by Google, so they are only listed when they are still installed. Use Antigravity instead.
 
 The app only changes its own entry in an agent's settings. If it can't read the file (for example because it contains comments), it leaves it alone and shows what to add under **Details**. For any other tool that supports local MCP servers, copy the configuration under **Another agent or tool**.
 

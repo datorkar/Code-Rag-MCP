@@ -159,13 +159,13 @@ Environment variables: `LOCAL_CODE_RAG_HOME` (data dir), `LOCAL_CODE_RAG_WINML_D
 |---|---|---|
 | GitHub Copilot (VS Code, CLI) | `~/.copilot/mcp-config.json` | `mcpServers` + `type`, `tools` |
 | Codex | `~/.codex/config.toml` | `[mcp_servers.<name>]` |
-| Cursor | `~/.cursor/mcp.json` | `mcpServers` |
+| Grok Build (Cursor) | `~/.cursor/mcp.json` | `mcpServers` |
 | Antigravity | `~/.gemini/config/mcp_config.json` | `mcpServers` |
-| Gemini Code Assist / CLI | `~/.gemini/settings.json` | `mcpServers` |
+| Gemini Code Assist / CLI (retired, listed only if installed) | `~/.gemini/settings.json` | `mcpServers` |
 | OpenCode | `~/.config/opencode/opencode.json(c)` | `mcp` (v2 reads it too), or `mcp.servers` if the file already uses it; `command` is an array |
-| Junie | `~/.junie/mcp/mcp.json` | `mcpServers` |
+| JetBrains Air / Junie | `~/.jetbrains/mcp/mcp.json` (all agents in Air) and `~/.junie/mcp/mcp.json` (Junie CLI) | `mcpServers` |
 | Visual Studio | `%USERPROFILE%\.mcp.json` | `servers` |
-| Windsurf / Devin Desktop | `%APPDATA%\devin\mcp_config.json`, older: `~/.codeium/windsurf/mcp_config.json` | `mcpServers` |
+| Devin Desktop (Windsurf) | `%APPDATA%\devin\mcp_config.json`, older: `~/.codeium/windsurf/mcp_config.json` | `mcpServers` |
 | Claude Desktop | `%APPDATA%\Claude\claude_desktop_config.json` (Store/MSIX: the package's private copy) | `mcpServers` |
 
 ## Export format (`.lcrag`)
