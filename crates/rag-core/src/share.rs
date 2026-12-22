@@ -267,7 +267,7 @@ pub async fn import_index(
     cfg.id = id.to_string();
     cfg.name = name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| meta.label.clone().unwrap_or(cfg.name.clone()));
     // Names stay on one line, and the exporter's description is dropped: both
-    // are shown to Claude, and a crafted file could smuggle in instructions.
+    // are shown to agents, and a crafted file could smuggle in instructions.
     cfg.name = cfg.name.split(char::is_control).collect::<Vec<_>>().join(" ").chars().take(120).collect();
     cfg.description = None;
     cfg.root_path = root_path.to_string();

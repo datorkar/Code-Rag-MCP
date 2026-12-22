@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
-  ClaudeSnippets,
+  ConnectInfo,
   ExportMeta,
   ExportReport,
   ImportReport,
@@ -43,8 +43,9 @@ export const api = {
   inspectExport: (path: string) => invoke<ExportMeta>("inspect_export", { path }),
   importIndex: (path: string, rootPath: string, indexId: string, name: string | null) =>
     invoke<ImportReport>("import_index", { path, rootPath, indexId, name }),
-  claudeSnippets: () => invoke<ClaudeSnippets>("claude_snippets"),
-  registerClaudeMcp: () => invoke<string>("register_claude_mcp"),
+  connectInfo: () => invoke<ConnectInfo>("connect_info"),
+  connectAgent: (id: string) => invoke<string>("connect_agent", { id }),
+  disconnectAgent: (id: string) => invoke<string>("disconnect_agent", { id }),
   /** `manual = false`: respects the setting and checks at most daily (may return null). */
   checkUpdate: (manual: boolean) => invoke<UpdateInfo | null>("check_update", { manual }),
   /** Downloads, verifies and installs the update found by checkUpdate, then restarts the app. */

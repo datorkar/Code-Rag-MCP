@@ -230,7 +230,7 @@ export function SettingsModal({
           )}
         </div>
         <div className="flex items-center justify-between">
-          <span className="text-xs text-zinc-500">Guided setup: hardware, GPU providers, model, Claude Code.</span>
+          <span className="text-xs text-zinc-500">Guided setup: hardware, GPU providers, model, coding agents.</span>
           <button className="btn-ghost" onClick={onRunSetup}>
             Run setup again
           </button>

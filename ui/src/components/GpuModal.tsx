@@ -160,7 +160,7 @@ export function GpuModal({ onClose }: { onClose: () => void }) {
           </div>
           <p className="mt-3 text-xs text-zinc-500">
             Providers are downloaded and kept up to date by Windows. The app uses newly enabled providers immediately;
-            restart Claude Code so the MCP server picks them up too.
+            restart your coding agents so the search server picks them up too.
           </p>
         </section>
       )}

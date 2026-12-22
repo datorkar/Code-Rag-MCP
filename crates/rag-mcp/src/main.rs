@@ -248,7 +248,7 @@ async fn main() -> anyhow::Result<()> {
         }
     });
     let engine = Engine::new()?;
-    // Free model RAM/VRAM when Claude has not searched for a while; the next
+    // Free model RAM/VRAM when the agent has not searched for a while; the next
     // search reloads it (a few seconds).
     tokio::spawn(async {
         let idle = std::time::Duration::from_secs(15 * 60);

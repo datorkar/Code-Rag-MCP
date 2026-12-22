@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use rag_core::agents::{AgentEnv, AgentInfo};
 use rag_core::embedder::{self, ModelSpec};
 use rag_core::{
     AppConfig, Cancelled, Engine, ExecutionProvider, IndexConfig, IndexInfo, Phase, Progress, SaveResult,
@@ -14,7 +15,6 @@ use rag_core::{
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 
-const MCP_SERVER_NAME: &str = "local-code-rag";
 
 struct AppState {
     engine: Engine,
@@ -137,12 +137,14 @@ struct FinishedEvent {
 }
 
 #[derive(Serialize)]
-struct ClaudeSnippets {
+struct ConnectInfo {
     exe_path: String,
     exe_exists: bool,
-    command: String,
-    json: String,
-    claude_md: String,
+    agents: Vec<AgentInfo>,
+    /// `mcpServers` JSON for clients that are not listed.
+    generic: String,
+    /// Paragraph for AGENTS.md / CLAUDE.md covering all indexes.
+    instructions: String,
 }
 
 #[tauri::command(async)]
@@ -354,7 +356,7 @@ async fn wait_turn(
 }
 
 /// Download the reranker after a build, with progress, instead of during
-/// Claude's first search. The index is fine without it, so errors only log.
+/// the first search. The index is fine without it, so errors only log.
 async fn fetch_reranker(engine: &Engine, index_id: &str, cancel: &AtomicBool, progress: &rag_core::ProgressFn) {
     let Ok(c) = engine.config() else { return };
     let Some(model) = c.reranker_model.clone() else { return };
@@ -379,7 +381,7 @@ async fn fetch_reranker(engine: &Engine, index_id: &str, cancel: &AtomicBool, pr
     }
 }
 
-/// Test search from the app: the same results Claude gets.
+/// Test search from the app: the same results agents get.
 #[tauri::command]
 async fn search_index(
     state: State<'_, AppState>,
@@ -601,7 +603,7 @@ fn mcp_exe_path() -> PathBuf {
     dir.join(name)
 }
 
-fn claude_md(indexes: &[IndexConfig]) -> String {
+fn agent_instructions(indexes: &[IndexConfig]) -> String {
     let mut s = String::from(
         "## Local code search (MCP: local-code-rag)\n\n\
          Use the `local-code-rag` MCP tools before grepping large codebases:\n\
@@ -621,50 +623,29 @@ fn claude_md(indexes: &[IndexConfig]) -> String {
     s
 }
 
+/// Supported coding agents and whether they are connected.
 #[tauri::command(async)]
-fn claude_snippets(state: State<'_, AppState>) -> CmdResult<ClaudeSnippets> {
+fn connect_info(state: State<'_, AppState>) -> CmdResult<ConnectInfo> {
     let exe = mcp_exe_path();
-    let exe_s = exe.display().to_string();
     let cfg = state.engine.config().map_err(err)?;
-    let json = serde_json::to_string_pretty(&serde_json::json!({
-        "mcpServers": { MCP_SERVER_NAME: { "type": "stdio", "command": exe_s, "args": [] } }
-    }))
-    .map_err(err)?;
-    Ok(ClaudeSnippets {
-        command: format!(
-            "claude mcp add --transport stdio --scope user {MCP_SERVER_NAME} -- \"{exe_s}\""
-        ),
+    Ok(ConnectInfo {
+        agents: AgentEnv::current().map_err(err)?.list(&exe),
+        generic: rag_core::agents::generic_config(&exe),
+        instructions: agent_instructions(&cfg.indexes),
         exe_exists: exe.exists(),
-        exe_path: exe_s,
-        json,
-        claude_md: claude_md(&cfg.indexes),
+        exe_path: exe.display().to_string(),
     })
 }
 
-/// Find `claude` on PATH (on Windows also `claude.exe` / `claude.cmd`, the
-/// npm shim), so it is started directly rather than through a shell.
-fn find_claude() -> Option<PathBuf> {
-    let names: &[&str] = if cfg!(windows) { &["claude.exe", "claude.cmd", "claude.bat"] } else { &["claude"] };
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .filter(|d| d.is_absolute())
-        .flat_map(|d| names.iter().map(move |n| d.join(n)))
-        .find(|p| p.is_file())
+/// Register the MCP server with an agent, for all its projects.
+#[tauri::command(async)]
+fn connect_agent(id: String) -> CmdResult<String> {
+    AgentEnv::current().and_then(|e| e.connect(&id, &mcp_exe_path())).map_err(|e| format!("{e:#}"))
 }
 
-fn claude_cmd(args: &[&str]) -> std::io::Result<std::process::Output> {
-    let exe = find_claude()
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "`claude` not found on PATH"))?;
-    let mut c = std::process::Command::new(exe);
-    c.args(args);
-    #[cfg(windows)]
-    {
-        // Rust escapes arguments for .cmd/.bat targets safely (and refuses
-        // ones it cannot escape), so no `cmd /C` string is built here.
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        c.creation_flags(CREATE_NO_WINDOW);
-    }
-    c.output()
+#[tauri::command(async)]
+fn disconnect_agent(id: String) -> CmdResult<String> {
+    AgentEnv::current().and_then(|e| e.disconnect(&id)).map_err(|e| format!("{e:#}"))
 }
 
 /// Paste-ready AGENTS.md / CLAUDE.md paragraph for one index.
@@ -708,38 +689,6 @@ async fn import_index(
     rag_core::share::import_index(&state.engine.paths, std::path::Path::new(&path), &root_path, &index_id, name)
         .await
         .map_err(err)
-}
-
-#[tauri::command]
-async fn register_claude_mcp() -> CmdResult<String> {
-    let exe = mcp_exe_path();
-    if !exe.exists() {
-        return Err(format!(
-            "rag-mcp executable not found at {} (build it with `cargo build --release -p rag-mcp`)",
-            exe.display()
-        ));
-    }
-    let exe_s = exe.display().to_string();
-    tauri::async_runtime::spawn_blocking(move || {
-        // Replace an existing registration (ignore "not found").
-        let _ = claude_cmd(&["mcp", "remove", "--scope", "user", MCP_SERVER_NAME]);
-        let out = claude_cmd(&[
-            "mcp", "add", "--transport", "stdio", "--scope", "user", MCP_SERVER_NAME, "--", &exe_s,
-        ])
-        .map_err(|e| format!("could not run `claude` (is Claude Code installed and on PATH?): {e}"))?;
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        if out.status.success() {
-            Ok(if text.trim().is_empty() { "Registered.".into() } else { text.trim().to_string() })
-        } else {
-            Err(format!("claude mcp add failed: {}", text.trim()))
-        }
-    })
-    .await
-    .map_err(err)?
 }
 
 /// GitHub `owner/repo` that publishes releases (release pages only).
@@ -870,8 +819,8 @@ async fn install_update(app: AppHandle, state: State<'_, AppState>) -> CmdResult
     app.restart();
 }
 
-/// Files the installer replaces that a running `rag-mcp` (kept open by Claude
-/// Code) holds locked. Windows allows renaming in-use files, so they are moved
+/// Files the installer replaces that a running `rag-mcp` (kept open by a
+/// coding agent) holds locked. Windows allows renaming in-use files, so they are moved
 /// aside right before the installer starts; the old process keeps running from
 /// the renamed file and the next start uses the new one.
 const LOCKED_FILES: &[&str] = &["rag-mcp.exe", "onnxruntime.dll", "DirectML.dll", "Microsoft.Windows.AI.MachineLearning.dll"];
@@ -1042,9 +991,10 @@ pub fn run() {
             search_index,
             preview_index,
             cancel_preview,
-            claude_snippets,
+            connect_info,
+            connect_agent,
+            disconnect_agent,
             agents_snippet,
-            register_claude_mcp,
             gpu_status,
             export_index,
             inspect_export,

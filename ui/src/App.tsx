@@ -7,7 +7,7 @@ import type { FinishedEvent, GlobalSettings, IndexConfig, IndexInfo, ModelSpec, 
 import { IndexCard } from "./components/IndexCard";
 import { IndexModal } from "./components/IndexModal";
 import { ProgressDrawer } from "./components/ProgressDrawer";
-import { ClaudeModal } from "./components/ClaudeModal";
+import { ConnectModal } from "./components/ConnectModal";
 import { SettingsModal } from "./components/SettingsModal";
 import { AgentsMdModal } from "./components/AgentsMdModal";
 import { GpuModal } from "./components/GpuModal";
@@ -26,7 +26,7 @@ export default function App() {
   const [finished, setFinished] = useState<Record<string, FinishedEvent>>({});
   const [drawerOpen, setDrawerOpen] = useState(true);
   const [editing, setEditing] = useState<Editing>(null);
-  const [showClaude, setShowClaude] = useState(false);
+  const [showConnect, setShowConnect] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [agentsFor, setAgentsFor] = useState<IndexInfo | null>(null);
   const [showGpu, setShowGpu] = useState(false);
@@ -57,7 +57,7 @@ export default function App() {
       .getSettings()
       .then((s) => {
         setSettings(s);
-        // First launch: guided setup (hardware, GPU providers, model, Claude Code).
+        // First launch: guided setup (hardware, GPU providers, model, agents).
         if (!s.setup_completed && s.index_count === 0) setShowSetup(true);
       })
       .catch((e) => setError(String(e)));
@@ -197,8 +197,8 @@ export default function App() {
           <button className="btn-ghost" onClick={() => setShowSettings(true)} disabled={!settings}>
             Settings
           </button>
-          <button className="btn-ghost" onClick={() => setShowClaude(true)}>
-            Install to Claude Code
+          <button className="btn-ghost" onClick={() => setShowConnect(true)}>
+            Connect agents
           </button>
           <button className="btn-primary" onClick={newIndex}>
             + Add index
@@ -228,7 +228,7 @@ export default function App() {
             <h2 className="text-base font-medium text-zinc-200">No indexes yet</h2>
             <p className="mt-1 text-sm text-zinc-500">
               Add a source folder (your Unreal project, engine headers, …). It is chunked, embedded locally and
-              exposed to Claude Code via MCP.
+              made searchable for your coding agents.
             </p>
             <button
               className="btn-primary mt-4"
@@ -289,7 +289,7 @@ export default function App() {
       )}
       {showGpu && <GpuModal onClose={() => setShowGpu(false)} />}
       {agentsFor && <AgentsMdModal ix={agentsFor} onClose={() => setAgentsFor(null)} />}
-      {showClaude && <ClaudeModal onClose={() => setShowClaude(false)} />}
+      {showConnect && <ConnectModal onClose={() => setShowConnect(false)} />}
       {showSettings && settings && (
         <SettingsModal
           initial={settings}

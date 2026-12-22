@@ -4,7 +4,7 @@ import { api } from "../api";
 import type { IndexInfo, SearchHit, SearchOutcome } from "../types";
 import { Field, Modal } from "./Modal";
 
-/** Try a search: the same results Claude gets from `search_index`. */
+/** Try a search: the same results agents get from `search_index`. */
 export function SearchModal({ indexes, initialId, onClose }: { indexes: IndexInfo[]; initialId: string; onClose: () => void }) {
   const [id, setId] = useState(initialId);
   const [query, setQuery] = useState("");
@@ -98,7 +98,7 @@ export function SearchModal({ indexes, initialId, onClose }: { indexes: IndexInf
         {error && <p className="rounded bg-red-500/10 px-3 py-2 text-sm whitespace-pre-wrap text-red-300">{error}</p>}
         {busy && slow && <p className="mb-3 text-xs text-zinc-500">Loading the model. This only happens on the first search.</p>}
         {!result && !error && !busy && (
-          <p className="text-xs text-zinc-500">Shows the same results Claude gets, so you can check what an index finds.</p>
+          <p className="text-xs text-zinc-500">Shows the same results your agents get, so you can check what an index finds.</p>
         )}
         {result && (
           <div className={busy ? "opacity-50" : ""}>

@@ -2,6 +2,14 @@
 
 What changed for users in each version. The section of a version becomes its GitHub release notes, so every version needs one.
 
+## Unreleased
+
+### New
+- **Connect agents** replaces *Install to Claude Code*. It finds the coding agents on your PC and connects them with one click: Claude Code, GitHub Copilot, OpenAI Codex, Cursor, Google Antigravity, Gemini Code Assist, OpenCode, JetBrains Junie, Visual Studio, Windsurf / Devin Desktop and Claude Desktop.
+- Agents can be disconnected from the app, and ones that still point to an old location can be updated.
+- A ready-made configuration for any other tool that supports MCP servers.
+- The first-launch setup connects any of these agents.
+
 ## 0.2.0 - 2026-12-22
 
 ### New

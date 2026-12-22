@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { api } from "../api";
 import type { IndexInfo } from "../types";
 import { Modal } from "./Modal";
-import { Snippet } from "./ClaudeModal";
+import { Snippet } from "./Snippet";
 
 export function AgentsMdModal({ ix, onClose }: { ix: IndexInfo; onClose: () => void }) {
   const [text, setText] = useState<string | null>(null);

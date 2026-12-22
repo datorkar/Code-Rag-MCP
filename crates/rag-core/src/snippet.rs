@@ -1,5 +1,5 @@
 //! Trim a retrieved chunk to the window of lines that best matches the query,
-//! so Claude gets the relevant part without the whole 3000-character chunk.
+//! so the agent gets the relevant part without the whole 3000-character chunk.
 
 use crate::store::SearchHit;
 

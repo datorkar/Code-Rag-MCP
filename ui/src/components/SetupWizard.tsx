@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { api } from "../api";
-import type { GlobalSettings, GpuStatus, HardwareSummary, ModelSpec, WinmlProgress } from "../types";
+import type { ConnectInfo, GlobalSettings, GpuStatus, HardwareSummary, ModelSpec, WinmlProgress } from "../types";
+import { AgentList } from "./AgentList";
 import { Field } from "./Modal";
 
-const STEPS = ["Welcome", "Hardware", "Model", "Claude Code", "Done"] as const;
+const STEPS = ["Welcome", "Hardware", "Model", "Agents", "Done"] as const;
 
 const MODEL_NOTES: Record<string, string> = {
   "jinaai/jina-embeddings-v2-base-code": "Trained on code. Best all-round choice.",
@@ -15,7 +16,7 @@ const MODEL_NOTES: Record<string, string> = {
 
 type Choice = Pick<GlobalSettings, "active_embed_model" | "default_precision" | "resource_mode">;
 
-/** First-launch setup: hardware + GPU providers, model choice, Claude Code registration. */
+/** First-launch setup: hardware + GPU providers, model choice, coding agents. */
 export function SetupWizard({
   settings,
   models,
@@ -32,7 +33,7 @@ export function SetupWizard({
   const [progress, setProgress] = useState<Record<string, WinmlProgress>>({});
   const [installing, setInstalling] = useState(false);
   const [choice, setChoice] = useState<Choice | null>(null);
-  const [claudeMsg, setClaudeMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [agents, setAgents] = useState<ConnectInfo | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -94,18 +95,6 @@ export function SetupWizard({
     }
   };
 
-  const registerClaude = async () => {
-    setBusy(true);
-    setClaudeMsg(null);
-    try {
-      setClaudeMsg({ ok: true, text: await api.registerClaudeMcp() });
-    } catch (e) {
-      setClaudeMsg({ ok: false, text: String(e) });
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const finish = async (addIndex: boolean, skipped = false) => {
     setBusy(true);
     setError(null);
@@ -144,14 +133,14 @@ export function SetupWizard({
             <div className="space-y-3">
               <h2 className="text-lg font-semibold text-zinc-50">Welcome to Local Code RAG</h2>
               <p>
-                This app indexes your code locally so Claude Code can search it by meaning and by name. Nothing leaves
-                your PC.
+                This app indexes your code locally so your coding agents can search it by meaning and by name. Indexing and
+                search run on this PC; an agent only receives the excerpts it searches for.
               </p>
               <p>A few quick steps:</p>
               <ol className="list-decimal space-y-1 pl-5 text-zinc-400">
                 <li>Check your hardware and enable GPU acceleration.</li>
                 <li>Pick an embedding model that suits it.</li>
-                <li>Connect the search tool to Claude Code.</li>
+                <li>Connect the search tool to your coding agents, such as Claude Code, Copilot, Codex or Cursor.</li>
               </ol>
               <p className="text-xs text-zinc-500">You can change everything later in Settings and the GPU dialog.</p>
             </div>
@@ -294,20 +283,12 @@ export function SetupWizard({
 
           {step === 3 && (
             <div className="space-y-3">
-              <h2 className="text-lg font-semibold text-zinc-50">Connect to Claude Code</h2>
+              <h2 className="text-lg font-semibold text-zinc-50">Connect your coding agents</h2>
               <p>
-                Registers the search tool with Claude Code (<code className="font-mono text-xs">claude mcp add</code>, user
-                scope), so every project can use your indexes. Requires Claude Code to be installed.
+                Adds the search tool to an agent, for all your projects. You can change this later with “Connect agents” in the
+                header.
               </p>
-              <button className="btn-primary" onClick={registerClaude} disabled={busy}>
-                {busy ? "Registering…" : "Register with Claude Code"}
-              </button>
-              {claudeMsg && (
-                <p className={`rounded px-3 py-2 text-xs whitespace-pre-wrap ${claudeMsg.ok ? "bg-emerald-500/10 text-emerald-300" : "bg-red-500/10 text-red-300"}`}>
-                  {claudeMsg.text}
-                  {!claudeMsg.ok && "\nYou can do this later with “Install to Claude Code” in the header."}
-                </p>
-              )}
+              <AgentList onInfo={setAgents} />
             </div>
           )}
 
@@ -339,7 +320,7 @@ export function SetupWizard({
           </button>
           {step < STEPS.length - 1 ? (
             <button className="btn-primary" onClick={() => setStep((s) => s + 1)} disabled={(step === 1 && installing) || (step >= 1 && !choice)}>
-              {step === 3 && !claudeMsg?.ok ? "Skip" : "Next"}
+              {step === 3 && !agents?.agents.some((a) => a.status === "connected") ? "Skip" : "Next"}
             </button>
           ) : (
             <div className="flex gap-2">

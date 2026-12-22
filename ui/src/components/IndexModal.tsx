@@ -114,7 +114,7 @@ export function IndexModal({ initial, isNew, models, onClose, onSave }: Props) {
             />
           )}
         </Field>
-        <Field label="ID (used by Claude)">
+        <Field label="ID (used by agents)">
           {(id) => (
             <input
               id={id}
@@ -147,7 +147,7 @@ export function IndexModal({ initial, isNew, models, onClose, onSave }: Props) {
           )}
         </Field>
 
-        <Field label="Description (optional, shown to Claude)" className="col-span-2">
+        <Field label="Description (optional, shown to agents)" className="col-span-2">
           {(id) => (
             <input
               id={id}
@@ -330,7 +330,7 @@ export function IndexModal({ initial, isNew, models, onClose, onSave }: Props) {
                   checked={ix.auto_update_on_search}
                   onChange={(e) => set("auto_update_on_search", e.target.checked)}
                 />
-                Pick up changed files when Claude searches
+                Pick up changed files when an agent searches
               </label>
               <label className={`mt-2 flex items-center gap-2 text-xs text-zinc-400 ${ix.auto_update_on_search ? "" : "opacity-40"}`}>
                 Look for changes at most every

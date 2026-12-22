@@ -160,12 +160,29 @@ export interface FinishedEvent {
   message: string;
 }
 
-export interface ClaudeSnippets {
+export interface AgentInfo {
+  id: string;
+  name: string;
+  /** Products that share this configuration. */
+  covers: string;
+  /** Looks installed on this PC. */
+  detected: boolean;
+  status: "not_connected" | "connected" | "outdated" | "unreadable";
+  problem: string | null;
+  /** Files changed by connecting; empty when the agent's own CLI is used. */
+  files: string[];
+  /** Command or configuration for doing it by hand. */
+  manual: string;
+}
+
+export interface ConnectInfo {
   exe_path: string;
   exe_exists: boolean;
-  command: string;
-  json: string;
-  claude_md: string;
+  /** Installed agents first. */
+  agents: AgentInfo[];
+  /** Configuration for clients that are not listed. */
+  generic: string;
+  instructions: string;
 }
 
 export interface DeviceInfo {
