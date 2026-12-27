@@ -1,9 +1,9 @@
 //! Paste-ready AGENTS.md / CLAUDE.md paragraph telling a coding agent how to
-//! use the `local-code-rag` MCP server for one specific project index.
+//! use the `all-index` MCP server for one specific project index.
 
 use crate::config::IndexConfig;
 
-pub const MCP_SERVER_NAME: &str = "local-code-rag";
+pub const MCP_SERVER_NAME: &str = "all-index";
 
 /// `index` is the project's own index; `others` are listed as extra sources
 /// (engine source, shared libraries, ...).
@@ -12,14 +12,15 @@ pub fn agents_md_snippet(index: &IndexConfig, others: &[IndexConfig]) -> String 
     let exts = index.allowed_extensions.join(" ");
     let id = &index.id;
     let mut s = format!(
-        "## Code search (`{MCP_SERVER_NAME}` MCP)\n\n\
-         This project ({what}) is indexed for semantic code search as `{id}`, rooted at `{root}` ({exts} files). \
+        "## Local search (`{MCP_SERVER_NAME}` MCP)\n\n\
+         This project ({what}) is indexed for semantic search as `{id}`, rooted at `{root}` ({exts} files). \
          Before grepping or reading files broadly, call `search_index(index_id=\"{id}\", query=\"...\")` with exact \
-         identifiers (class, function or variable names) and/or a short description of the behaviour you need; it \
-         returns ranked `path:start-end` excerpts with paths relative to `{root}`, so open those files for full context. \
+         identifiers or terms and/or a short description of what you need; it returns ranked excerpts with paths \
+         relative to `{root}` and line ranges (code, text) or the page, slide, sheet or heading (documents). Open code \
+         files for full context; for PDF and Office files search again for more, as they can't be read as text. \
          When you know where to look, narrow the search with `path_filter` (a folder such as \"Source/MyModule\" or a glob \
          such as \"**/*Movement*\") and/or `extensions` (e.g. [\".h\"] for declarations only). \
-         Searches answer from the index right away and pick up edited files in the background, so code written in the \
+         Searches answer from the index right away and pick up edited files in the background, so changes from the \
          last few minutes may be missing: read those files directly. After large changes (branch switches, big merges) \
          call `reindex_path(index_id=\"{id}\")`.",
         root = index.root_path,
@@ -32,8 +33,8 @@ pub fn agents_md_snippet(index: &IndexConfig, others: &[IndexConfig]) -> String 
             .collect::<Vec<_>>()
             .join(", ");
         s.push_str(&format!(
-            " Other indexes you can search the same way: {list}; use them for engine or library code instead of \
-             guessing APIs."
+            " Other indexes you can search the same way: {list}; use them for engine or library code and \
+             reference documents instead of guessing."
         ));
     }
     s.push('\n');

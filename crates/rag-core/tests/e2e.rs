@@ -257,7 +257,7 @@ async fn export_import_roundtrip() {
     .unwrap();
     a.sync("src", SyncOptions::default()).await.unwrap();
 
-    let out = data_a.path().join("src.lcrag");
+    let out = data_a.path().join("src.allindex");
     let rep = share::export_index(&a.paths, "src", &out, Some("test source v1".into())).await.unwrap();
     assert_eq!(rep.chunks, 3);
     let meta = share::inspect(&out).unwrap();
@@ -266,7 +266,7 @@ async fn export_import_roundtrip() {
 
     // A damaged export fails without leaving a table or manifest behind.
     let raw = zstd::decode_all(std::fs::File::open(&out).unwrap()).unwrap();
-    let cut = data_a.path().join("cut.lcrag");
+    let cut = data_a.path().join("cut.allindex");
     std::fs::write(&cut, zstd::encode_all(&raw[..raw.len() - 1500], 3).unwrap()).unwrap();
     assert!(share::inspect(&cut).is_ok(), "only the chunk data is damaged");
     assert!(share::import_index(&b.paths, &cut, &src_b.path().to_string_lossy(), "shared", None).await.is_err());
@@ -705,4 +705,79 @@ async fn model_download_reports_progress() {
     assert!(last.1 > 50_000_000 && last.0 == last.1, "{last:?}");
     // Cached now: nothing is reported.
     ensure_model(SMALL, ModelVariant::Fp32, dir.path(), &go, &mut |_, _, _| panic!("already there")).await.unwrap();
+}
+
+/// PDF, Word, PowerPoint, Excel, HTML and Markdown in one index, searched in
+/// another language than the text. Uses `multilingual-e5-small`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn documents_are_searchable() {
+    let src = tempfile::tempdir().unwrap();
+    let s = src.path();
+    let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    for f in ["Combat.docx", "Kickoff.pptx", "Lighting.pdf", "Scan.pdf", "Balance.xlsx"] {
+        std::fs::copy(data.join(f), s.join(f)).unwrap();
+    }
+    std::fs::write(s.join("~$Combat.docx"), "lock file").unwrap();
+    std::fs::write(
+        s.join("wiki.html"),
+        "<html><body><nav>Home</nav><h1>Build farm</h1><h2>Nightly</h2><p>The nightly build starts at 02:00 and uploads the symbols.</p></body></html>",
+    )
+    .unwrap();
+    std::fs::write(s.join("notes.md"), "# Notizen\n\n## Wald\n\nDas Volumenlicht im Wald wird nachts deaktiviert.\n").unwrap();
+
+    let app = tempfile::tempdir().unwrap();
+    let engine = Engine::with_paths(Paths::at(app.path()).unwrap());
+    #[cfg(unix)]
+    if let Ok(m) = std::env::var("RAG_TEST_MODELS") {
+        std::fs::remove_dir_all(engine.paths.models_dir()).ok();
+        std::os::unix::fs::symlink(m, engine.paths.models_dir()).unwrap();
+    }
+    let model = std::env::var("RAG_TEST_DOC_MODEL").unwrap_or("intfloat/multilingual-e5-small".into());
+    engine
+        .save_index(
+            IndexConfig {
+                id: "docs".into(),
+                root_path: s.to_string_lossy().into(),
+                embed_model: model,
+                allowed_extensions: ["md", "pdf", "docx", "pptx", "xlsx", "html"].map(String::from).to_vec(),
+                chunk_size: 1000,
+                chunk_overlap: 100,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let r = engine.sync("docs", SyncOptions::default()).await.unwrap();
+    assert_eq!((r.files_added, r.files_no_text, r.files_unreadable), (7, 1, 0), "the scan has no text");
+
+    // (query, file, place)
+    for (q, file, place) in [
+        ("how much does armor reduce damage", "Combat.docx", "Combat design"),
+        ("belichting limiet binnen", "Lighting.pdf", "Page 2"),
+        ("budget for foliage with Nanite", "Kickoff.pptx", "Slide 2: Art pipeline"),
+        ("damage of Sword 85", "Balance.xlsx", "Sheet Weapons, rows 81-91"),
+        ("when does the nightly build run", "wiki.html", "Build farm"),
+        ("volumetric light in the forest at night", "notes.md", "Notizen"),
+    ] {
+        let out = engine.search("docs", q, 3, false).await.unwrap();
+        let h = &out.hits[0];
+        assert_eq!((h.path.as_str(), h.context.as_str()), (file, place), "{q}: {:#?}", out.hits);
+        assert!(!h.outdated, "{q}");
+        assert_eq!(h.document, file != "notes.md");
+    }
+
+    // The scan is not looked at again; a changed document is flagged, then updated.
+    let r = engine.sync("docs", SyncOptions::default()).await.unwrap();
+    assert_eq!((r.files_added + r.files_modified, r.chunks_embedded), (0, 0));
+    let file = app.path().join("docs.allindex");
+    rag_core::share::export_index(&engine.paths, "docs", &file, None).await.unwrap();
+    let imp = rag_core::share::import_index(&engine.paths, &file, &s.to_string_lossy(), "copy", None).await.unwrap();
+    assert_eq!(imp.files_rejected, 0, "converted text is verified against the local documents");
+    std::fs::copy(data.join("Scan.pdf"), s.join("Lighting.pdf")).unwrap();
+    let out = engine.search("docs", "auto exposure clamped in interiors", 3, false).await.unwrap();
+    assert!(out.hits.iter().any(|h| h.path == "Lighting.pdf" && h.outdated), "{:#?}", out.hits);
+    engine.sync("docs", SyncOptions::default()).await.unwrap();
+    let out = engine.search("docs", "auto exposure clamped in interiors", 3, false).await.unwrap();
+    assert!(out.hits.iter().all(|h| h.path != "Lighting.pdf"));
 }

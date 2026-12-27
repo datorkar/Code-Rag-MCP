@@ -39,6 +39,8 @@ pub enum Tier {
 pub struct Recommendation {
     pub tier: Tier,
     pub model: String,
+    /// Model for indexes of documents.
+    pub document_model: String,
     pub precision: Precision,
     pub resource_mode: ResourceMode,
     /// One-line explanation for the UI.
@@ -47,6 +49,9 @@ pub struct Recommendation {
 
 pub const MODEL_DEFAULT: &str = "jinaai/jina-embeddings-v2-base-code";
 pub const MODEL_LIGHT: &str = "BAAI/bge-small-en-v1.5";
+/// The same choice for indexes of documents (any language).
+pub const DOC_MODEL_DEFAULT: &str = crate::config::DEFAULT_DOCUMENT_MODEL;
+pub const DOC_MODEL_LIGHT: &str = "intfloat/multilingual-e5-small";
 
 /// Pick model, precision and resource mode for the detected hardware.
 pub fn recommend(hw: &Hardware) -> Recommendation {
@@ -64,28 +69,29 @@ pub fn recommend(hw: &Hardware) -> Recommendation {
             MODEL_DEFAULT,
             Precision::Standard,
             ResourceMode::Auto,
-            "Discrete GPU with enough memory: the code-trained default model at full quality and speed.",
+            "Discrete GPU with enough memory: the best models for code and documents at full quality and speed.",
         ),
         Tier::SmallGpu => (
             MODEL_DEFAULT,
             Precision::Standard,
             ResourceMode::Auto,
-            "Discrete GPU: the code-trained default model fits; batches are sized to the GPU automatically.",
+            "Discrete GPU: the code-trained default model fits, with a small one for documents; batches are sized to the GPU automatically.",
         ),
         Tier::Integrated => (
             MODEL_LIGHT,
             Precision::Standard,
             ResourceMode::Low,
-            "Integrated graphics share memory with the system: a small, fast model and low-impact indexing keep the PC responsive.",
+            "Integrated graphics share memory with the system: small, fast models and low-impact indexing keep the PC responsive.",
         ),
         Tier::Cpu => (
             MODEL_LIGHT,
             Precision::Int8,
             ResourceMode::Low,
-            "No GPU acceleration: a small model in INT8 is the fastest option on the CPU.",
+            "No GPU acceleration: small models are the fastest option on the CPU.",
         ),
     };
-    Recommendation { tier, model: model.into(), precision, resource_mode, reason: reason.into() }
+    let document_model = if tier == Tier::Gpu { DOC_MODEL_DEFAULT } else { DOC_MODEL_LIGHT };
+    Recommendation { tier, model: model.into(), document_model: document_model.into(), precision, resource_mode, reason: reason.into() }
 }
 
 /// Integrated when little dedicated VRAM is reported, or by well-known iGPU names.
@@ -230,6 +236,7 @@ mod tests {
         let laptop = recommend(&hw(&[("Intel(R) Arc(TM) Graphics", 0.125)]));
         assert_eq!(laptop.tier, Tier::Integrated);
         assert_eq!(laptop.model, MODEL_LIGHT);
+        assert_eq!(laptop.document_model, DOC_MODEL_LIGHT);
         assert_eq!(laptop.resource_mode, ResourceMode::Low);
         // AMD APU with a large UMA frame buffer is still integrated.
         assert_eq!(recommend(&hw(&[("AMD Radeon(TM) Graphics", 4.0)])).tier, Tier::Integrated);

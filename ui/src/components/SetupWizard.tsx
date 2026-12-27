@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { api } from "../api";
 import type { ConnectInfo, GlobalSettings, GpuStatus, HardwareSummary, ModelSpec, WinmlProgress } from "../types";
@@ -12,9 +12,11 @@ const MODEL_NOTES: Record<string, string> = {
   "BAAI/bge-small-en-v1.5": "Small and ~5× faster. Laptops and huge codebases.",
   "Alibaba-NLP/gte-base-en-v1.5": "Strong general retrieval; mixed code + docs.",
   "lightonai/modernbert-embed-large": "Highest quality, slowest. Needs a strong GPU.",
+  "BAAI/bge-m3": "Documents in any language. Best quality; needs a GPU.",
+  "intfloat/multilingual-e5-small": "Documents in any language. Small and fast; laptops.",
 };
 
-type Choice = Pick<GlobalSettings, "active_embed_model" | "default_precision" | "resource_mode">;
+type Choice = Pick<GlobalSettings, "active_embed_model" | "document_embed_model" | "default_precision" | "resource_mode">;
 
 /** First-launch setup: hardware + GPU providers, model choice, coding agents. */
 export function SetupWizard({
@@ -49,11 +51,13 @@ export function SetupWizard({
           settings.setup_completed
             ? {
                 active_embed_model: settings.active_embed_model,
+                document_embed_model: settings.document_embed_model,
                 default_precision: settings.default_precision,
                 resource_mode: settings.resource_mode,
               }
             : {
                 active_embed_model: h.recommendation.model,
+                document_embed_model: h.recommendation.document_model,
                 default_precision: h.recommendation.precision,
                 resource_mode: h.recommendation.resource_mode,
               },
@@ -78,12 +82,6 @@ export function SetupWizard({
 
   const pending = gpu?.providers.filter((p) => p.certified && p.ready_state !== "ready") ?? [];
   const ready = gpu?.providers.filter((p) => p.ready_state === "ready") ?? [];
-  // The recommended models, plus the current one when it is another.
-  const shown = useMemo(
-    () => models.filter((m) => m.recommended || (settings.setup_completed && m.id === settings.active_embed_model)),
-    [models, settings],
-  );
-
   const installProviders = async () => {
     setError(null);
     setInstalling(true);
@@ -131,16 +129,16 @@ export function SetupWizard({
         <div className="min-h-[340px] overflow-y-auto px-6 py-5 text-sm text-zinc-300">
           {step === 0 && (
             <div className="space-y-3">
-              <h2 className="text-lg font-semibold text-zinc-50">Welcome to Local Code RAG</h2>
+              <h2 className="text-lg font-semibold text-zinc-50">Welcome to All-Index</h2>
               <p>
-                This app indexes your code locally so your coding agents can search it by meaning and by name. Indexing and
+                This app indexes your code and documents locally, so your agents can search them by meaning and by name. Indexing and
                 search run on this PC; an agent only receives the excerpts it searches for.
               </p>
               <p>A few quick steps:</p>
               <ol className="list-decimal space-y-1 pl-5 text-zinc-400">
                 <li>Check your hardware and enable GPU acceleration.</li>
-                <li>Pick an embedding model that suits it.</li>
-                <li>Connect the search tool to your coding agents, such as Claude Code, GitHub Copilot or Codex.</li>
+                <li>Pick embedding models that suit it.</li>
+                <li>Connect the search tool to your agents, such as Claude Code, GitHub Copilot or Codex.</li>
               </ol>
               <p className="text-xs text-zinc-500">You can change everything later in Settings and the GPU dialog.</p>
             </div>
@@ -216,34 +214,46 @@ export function SetupWizard({
 
           {step === 2 && choice && hw && (
             <div className="space-y-4">
-              <h2 className="text-lg font-semibold text-zinc-50">Embedding model</h2>
+              <h2 className="text-lg font-semibold text-zinc-50">Embedding models</h2>
               <p className="rounded bg-indigo-500/10 px-3 py-2 text-xs text-indigo-200">{hw.recommendation.reason}</p>
-              <div className="space-y-1.5">
-                {shown.map((m) => (
-                  <label
-                    key={m.id}
-                    className={`flex cursor-pointer items-start gap-3 rounded-md border px-3 py-2 ${
-                      choice.active_embed_model === m.id ? "border-indigo-500 bg-indigo-500/10" : "border-zinc-800 hover:border-zinc-700"
-                    }`}
-                  >
-                    <input
-                      type="radio"
-                      className="mt-1 accent-indigo-500"
-                      checked={choice.active_embed_model === m.id}
-                      onChange={() => setChoice({ ...choice, active_embed_model: m.id })}
-                    />
-                    <div className="min-w-0">
-                      <div className="text-zinc-100">
-                        {m.id.split("/").pop()}
-                        {m.id === hw.recommendation.model && <span className="ml-2 text-xs text-indigo-300">recommended</span>}
-                      </div>
-                      <div className="text-xs text-zinc-500">
-                        {MODEL_NOTES[m.id] ?? m.description} · {m.size_gb.toFixed(2)} GB · {m.max_context} tokens
-                      </div>
-                    </div>
-                  </label>
-                ))}
-              </div>
+              {(
+                [
+                  ["active_embed_model", "For source code", hw.recommendation.model],
+                  ["document_embed_model", "For documents", hw.recommendation.document_model],
+                ] as const
+              ).map(([key, label, recommended]) => (
+                <div key={key} role="radiogroup" aria-label={label} className="space-y-1.5">
+                  <div className="label">{label}</div>
+                  {models
+                    .filter((m) => m.id === choice[key] || (m.recommended && m.multilingual === (key === "document_embed_model")))
+                    .map((m) => (
+                      <label
+                        key={m.id}
+                        className={`flex cursor-pointer items-start gap-3 rounded-md border px-3 py-2 ${
+                          choice[key] === m.id ? "border-indigo-500 bg-indigo-500/10" : "border-zinc-800 hover:border-zinc-700"
+                        }`}
+                      >
+                        <input
+                          type="radio"
+                          name={key}
+                          className="mt-1 accent-indigo-500"
+                          checked={choice[key] === m.id}
+                          onChange={() => setChoice({ ...choice, [key]: m.id })}
+                        />
+                        <div className="min-w-0">
+                          <div className="text-zinc-100">
+                            {m.id.split("/").pop()}
+                            {m.id === recommended && <span className="ml-2 text-xs text-indigo-300">recommended</span>}
+                          </div>
+                          <div className="text-xs text-zinc-500">
+                            {MODEL_NOTES[m.id] ?? m.description} · {m.size_gb.toFixed(2)} GB · {m.max_context} tokens
+                          </div>
+                        </div>
+                      </label>
+                    ))}
+                </div>
+              ))}
+              <p className="text-xs text-zinc-500">A model is only downloaded when an index uses it.</p>
               <div className="grid grid-cols-2 gap-4">
                 <Field label="Precision for new indexes">
                   {(id) => (
@@ -297,7 +307,8 @@ export function SetupWizard({
               <h2 className="text-lg font-semibold text-zinc-50">All set</h2>
               <ul className="space-y-1 text-zinc-400">
                 <li>
-                  Model: <span className="text-zinc-200">{choice.active_embed_model.split("/").pop()}</span>
+                  Models: <span className="text-zinc-200">{choice.active_embed_model.split("/").pop()}</span> (code),{" "}
+                  <span className="text-zinc-200">{choice.document_embed_model.split("/").pop()}</span> (documents)
                   {choice.default_precision === "int8" && " (INT8)"}
                 </li>
                 <li>
@@ -307,7 +318,7 @@ export function SetupWizard({
                   GPU providers: <span className="text-zinc-200">{ready.length > 0 ? ready.map((p) => p.name).join(", ") : "DirectML / CPU"}</span>
                 </li>
               </ul>
-              <p>Next, add a folder to index, for example your project or the engine source.</p>
+              <p>Next, add a folder to index, for example your project, the engine source or your design documents.</p>
             </div>
           )}
 

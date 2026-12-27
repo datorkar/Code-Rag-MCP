@@ -2,6 +2,25 @@
 
 What changed for users in each version. The section of a version becomes its GitHub release notes, so every version needs one.
 
+## Unreleased
+
+**Local Code RAG is now All-Index**: it indexes documents as well as code.
+
+> All-Index installs as a new app with its own data folder. Add your indexes and connect your agents again. In *Local Code RAG*, press **Disconnect** for each agent before you uninstall it. Exported `.lcrag` files can't be imported; export them again as `.allindex`.
+
+### New
+- **Documents:** PDF, Word, PowerPoint, Excel and HTML files can be indexed and searched. Results name the page, slide, sheet or heading.
+- **Any language:** two multilingual models, *bge-m3* and *multilingual-e5-small*. You can ask in one language and find text in another. Documents have their own default model in the setup and in **Settings**.
+- **Add index** asks what is in the folder (source code, documents or both) and picks file types, ignored folders and model to match.
+- Markdown is split at its headings, and results show the headings above the text.
+- After a build the app says how many files had no usable text (scanned, password protected or binary).
+
+### Changed
+- The search tool for agents is called `all-index`, the data folder `%APPDATA%\all-index` and the environment variables start with `ALL_INDEX_`. Copy the AGENTS.md text into your projects again.
+
+### Fixed
+- Text files in UTF-16 or Windows-1252 are read correctly.
+
 ## 0.3.1 - 2026-12-22
 
 ### Changed

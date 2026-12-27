@@ -1,8 +1,9 @@
-//! AST-aware chunking (tree-sitter via `text-splitter`) with a plain-text fallback.
+//! AST-aware chunking of code (tree-sitter via `text-splitter`), heading-aware
+//! chunking of Markdown and converted documents, plain text for the rest.
 
 use std::collections::HashSet;
 
-use text_splitter::{ChunkConfig, CodeSplitter, TextSplitter};
+use text_splitter::{ChunkConfig, CodeSplitter, MarkdownSplitter, TextSplitter};
 use tree_sitter::{Language, Node, Parser};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12,7 +13,8 @@ pub struct Chunk {
     pub end_line: u32,
     pub text: String,
     /// Enclosing scopes at the chunk start, e.g.
-    /// `namespace UE > class UFoo : public UObject > void UFoo::Tick(float DeltaTime)`.
+    /// `namespace UE > class UFoo : public UObject > void UFoo::Tick(float DeltaTime)`,
+    /// or the headings above it in a document (`Page 3`, `Combat > Damage types`).
     pub context: String,
 }
 
@@ -79,17 +81,56 @@ fn label(node: Node, src: &str) -> Option<String> {
         }
         out.push_str(w);
     }
-    let out = out.trim_end_matches([':', '{', ';']).trim().to_string();
-    if out.is_empty() {
-        return None;
+    let out = out.trim_end_matches([':', '{', ';']).trim();
+    (!out.is_empty()).then(|| shorten(out))
+}
+
+fn shorten(s: &str) -> String {
+    if s.chars().count() <= MAX_LABEL {
+        return s.to_string();
     }
-    Some(if out.chars().count() > MAX_LABEL {
-        let mut t: String = out.chars().take(MAX_LABEL - 1).collect();
-        t.push('…');
-        t
-    } else {
-        out
-    })
+    let mut t: String = s.chars().take(MAX_LABEL - 1).collect();
+    t.push('…');
+    t
+}
+
+/// Markdown headings outside code fences: `(byte offset, level, text)`.
+fn headings(text: &str) -> Vec<(usize, usize, String)> {
+    let mut out = Vec::new();
+    let mut fence: Option<&str> = None;
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        let start = at;
+        at += line.len();
+        let t = line.trim();
+        if let Some(f) = fence {
+            if t.starts_with(f) {
+                fence = None;
+            }
+            continue;
+        }
+        fence = ["```", "~~~"].into_iter().find(|f| t.starts_with(f));
+        let level = t.bytes().take_while(|b| *b == b'#').count();
+        // Indented by 4 it is a code block.
+        if !(1..=6).contains(&level) || !t[level..].starts_with([' ', '\t']) || line.starts_with(['\t']) || line.starts_with("    ") {
+            continue;
+        }
+        let words = t[level..].trim().trim_end_matches('#').split_whitespace().collect::<Vec<_>>().join(" ");
+        if !words.is_empty() {
+            out.push((start, level, shorten(&words)));
+        }
+    }
+    out
+}
+
+/// The headings that byte `at` is under, outermost first.
+fn heading_path(headings: &[(usize, usize, String)], at: usize) -> String {
+    let mut path: Vec<(usize, &str)> = Vec::new();
+    for (_, level, text) in headings.iter().take_while(|h| h.0 <= at) {
+        path.retain(|p| p.0 < *level);
+        path.push((*level, text));
+    }
+    join_innermost(path.into_iter().rev().map(|p| p.1.to_string()))
 }
 
 /// Enclosing scopes of byte `at`, outermost first, trimmed to `MAX_CONTEXT`
@@ -108,7 +149,11 @@ fn context_at(root: Node, src: &str, at: usize) -> String {
             None => break,
         }
     }
-    // labels: innermost first. Keep as many inner ones as fit.
+    join_innermost(labels)
+}
+
+/// Join labels given innermost first, keeping as many inner ones as fit.
+fn join_innermost(labels: impl IntoIterator<Item = String>) -> String {
     let mut kept: Vec<String> = Vec::new();
     let mut len = 0;
     for l in labels {
@@ -154,9 +199,30 @@ pub fn chunk_file(
     let skip = crate::boilerplate::content_start(rel_path, text, boilerplate);
     let body = &text[skip..];
     let lang = language_for(rel_path);
-    let pieces: Vec<(usize, &str)> = match lang.clone().and_then(|lang| CodeSplitter::new(lang, config()).ok()) {
-        Some(splitter) => splitter.chunk_indices(body).collect(),
-        None => TextSplitter::new(config()).chunk_indices(body).collect(),
+    let markdown = crate::extract::is_markdown(rel_path);
+    let heads = if markdown { headings(body) } else { Vec::new() };
+    let pieces: Vec<(usize, &str)> = if markdown {
+        let splitter = MarkdownSplitter::new(config());
+        // Pages and slides are split one by one: a result is on one page.
+        let mut cuts = vec![0];
+        if crate::extract::Kind::of(rel_path).is_some_and(|k| k.is_paged()) {
+            cuts.extend(heads.iter().filter(|h| h.1 == 1 && h.0 > 0).map(|h| h.0));
+        }
+        cuts.push(body.len());
+        cuts.windows(2)
+            .flat_map(|w| splitter.chunk_indices(&body[w[0]..w[1]]).map(|(o, s)| (w[0] + o, s)).collect::<Vec<_>>())
+            .collect()
+    } else if let Some(splitter) = lang.clone().and_then(|lang| CodeSplitter::new(lang, config()).ok()) {
+        splitter.chunk_indices(body).collect()
+    } else {
+        TextSplitter::new(config()).chunk_indices(body).collect()
+    };
+    // Headings split off from a long section: the chunks below carry them as context.
+    let only_headings = |s: &str| s.lines().all(|l| l.trim().is_empty() || l.trim_start().starts_with('#'));
+    let pieces: Vec<_> = if markdown && pieces.iter().any(|p| !only_headings(p.1)) {
+        pieces.into_iter().filter(|p| !only_headings(p.1)).collect()
+    } else {
+        pieces
     };
     // Parse once more for scope context (the splitter's tree is not exposed).
     let tree = lang.and_then(|l| {
@@ -171,7 +237,10 @@ pub fn chunk_file(
         .filter(|(_, s)| !s.trim().is_empty())
         .map(|(off, s)| {
             let end_byte = off + s.len().saturating_sub(1);
-            let context = tree.as_ref().map(|t| context_at(t.root_node(), body, off)).unwrap_or_default();
+            let context = match &tree {
+                Some(t) => context_at(t.root_node(), body, off),
+                None => heading_path(&heads, off),
+            };
             Chunk {
                 rel_path: rel_path.to_string(),
                 start_line: line_of(&starts, skip + off),
@@ -231,6 +300,30 @@ mod tests {
         assert!(jump.context.contains("AFoo::Jump(int Height)"), "{:?}", jump.context);
         assert!(jump.embedding_input().contains("// In: "));
         assert!(jump.fts_input().contains("do jump"));
+    }
+
+    #[test]
+    fn markdown_context_is_the_heading_path() {
+        let src = "# Combat\n\nIntro text.\n\n## Damage\n\nArmor lowers damage.\n\n```sh\n# not a heading\n```\n\n## Healing\n\nPotions heal.\n";
+        let chunks = chunk_text("docs/combat.md", src, 60, 0);
+        let find = |t: &str| chunks.iter().find(|c| c.text.contains(t)).unwrap();
+        assert_eq!(find("Armor").context, "Combat > Damage");
+        assert_eq!(find("Potions").context, "Combat > Healing");
+        assert_eq!(find("Potions").end_line, 15);
+    }
+
+    #[test]
+    fn pages_are_chunked_separately() {
+        let src = "# Page 1\n\nShort.\n\n# Page 2\n\nAlso short.\n";
+        let chunks = chunk_text("a.pdf", src, 1000, 0);
+        let ctx: Vec<_> = chunks.iter().map(|c| (c.context.as_str(), c.start_line)).collect();
+        assert_eq!(ctx, [("Page 1", 1), ("Page 2", 5)]);
+        // A page longer than a chunk has no chunk with just its heading.
+        let long = format!("# Page 7\n\n{}", "Some words here. ".repeat(20));
+        let chunks = chunk_text("a.pdf", &long, 100, 0);
+        assert!(chunks.len() > 2 && chunks.iter().all(|c| c.context == "Page 7" && c.text.contains("words")));
+        // Other documents fill their chunks.
+        assert_eq!(chunk_text("a.docx", src, 1000, 0).len(), 1);
     }
 
     #[test]

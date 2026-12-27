@@ -89,7 +89,7 @@ export function SearchModal({ indexes, initialId, onClose }: { indexes: IndexInf
             )}
           </Field>
           <Field label="File types">
-            {(fid) => <input id={fid} className="input font-mono" value={exts} placeholder=".h .cpp" onChange={(e) => setExts(e.target.value)} />}
+            {(fid) => <input id={fid} className="input font-mono" value={exts} placeholder=".h .pdf" onChange={(e) => setExts(e.target.value)} />}
           </Field>
         </div>
       </form>
@@ -124,16 +124,18 @@ export function SearchModal({ indexes, initialId, onClose }: { indexes: IndexInf
 
 function Hit({ hit }: { hit: SearchHit }) {
   const [copied, setCopied] = useState(false);
-  const where = `${hit.path}:${hit.start_line}`;
+  const where = hit.document ? hit.path : `${hit.path}:${hit.start_line}`;
   return (
     <div className="rounded-md border border-zinc-800">
       <div className="flex items-center justify-between gap-3 border-b border-zinc-800 px-3 py-1.5 text-xs">
         <div className="min-w-0">
           <div className="truncate font-mono text-zinc-200" title={hit.path}>
             {hit.path}
-            <span className="text-zinc-500">
-              :{hit.start_line}-{hit.end_line}
-            </span>
+            {!hit.document && (
+              <span className="text-zinc-500">
+                :{hit.start_line}-{hit.end_line}
+              </span>
+            )}
           </div>
           {hit.context && (
             <div className="truncate text-zinc-500" title={hit.context}>
@@ -163,7 +165,7 @@ function Hit({ hit }: { hit: SearchHit }) {
           </button>
         </div>
       </div>
-      <pre className="max-h-64 overflow-auto p-3 font-mono text-xs text-zinc-300">{hit.text}</pre>
+      <pre className={`max-h-64 overflow-auto p-3 text-xs text-zinc-300 ${hit.document ? "font-sans whitespace-pre-wrap" : "font-mono"}`}>{hit.text}</pre>
     </div>
   );
 }

@@ -94,6 +94,7 @@ fn err(e: impl std::fmt::Display) -> String {
 #[derive(Serialize, Deserialize, Clone)]
 struct GlobalSettings {
     active_embed_model: String,
+    document_embed_model: String,
     execution_provider: ExecutionProvider,
     embed_batch_size: usize,
     #[serde(default)]
@@ -184,6 +185,7 @@ fn settings_of(c: &AppConfig, engine: &Engine) -> GlobalSettings {
     };
     GlobalSettings {
         active_embed_model: c.active_embed_model.clone(),
+        document_embed_model: c.document_embed_model.clone(),
         execution_provider: c.execution_provider,
         embed_batch_size: c.embed_batch_size,
         embed_token_budget: c.embed_token_budget,
@@ -206,6 +208,7 @@ fn settings_of(c: &AppConfig, engine: &Engine) -> GlobalSettings {
 #[tauri::command(async)]
 fn save_settings(state: State<'_, AppState>, settings: GlobalSettings) -> CmdResult<GlobalSettings> {
     embedder::resolve_model(&settings.active_embed_model).map_err(err)?;
+    embedder::resolve_model(&settings.document_embed_model).map_err(err)?;
     let reranker = settings.reranker_model.clone().filter(|m| !m.trim().is_empty());
     if let Some(r) = &reranker {
         embedder::resolve_reranker(r).map_err(err)?;
@@ -214,6 +217,7 @@ fn save_settings(state: State<'_, AppState>, settings: GlobalSettings) -> CmdRes
         .engine
         .update_settings(|c| {
             c.active_embed_model = settings.active_embed_model.clone();
+            c.document_embed_model = settings.document_embed_model.clone();
             c.execution_provider = settings.execution_provider;
             c.embed_batch_size = settings.embed_batch_size.min(512);
             c.embed_token_budget = settings.embed_token_budget;
@@ -296,10 +300,15 @@ fn start_index(
                 ok: true,
                 cancelled: false,
                 message: format!(
-                    "+{} ~{} -{} files{} · {} chunks embedded, {} reused · {} total · {:.1}s ({})",
+                    "+{} ~{} -{} files{}{} · {} chunks embedded, {} reused · {} total · {:.1}s ({})",
                     r.files_added, r.files_modified, r.files_removed,
                     if r.files_unreadable > 0 {
                         format!(" · {} could not be read (in use?), retried next time", r.files_unreadable)
+                    } else {
+                        String::new()
+                    },
+                    if r.files_no_text > 0 {
+                        format!(" · {} without usable text (scanned, password protected or binary)", r.files_no_text)
                     } else {
                         String::new()
                     },
@@ -605,11 +614,11 @@ fn mcp_exe_path() -> PathBuf {
 
 fn agent_instructions(indexes: &[IndexConfig]) -> String {
     let mut s = String::from(
-        "## Local code search (MCP: local-code-rag)\n\n\
-         Use the `local-code-rag` MCP tools before grepping large codebases:\n\
+        "## Local search (MCP: all-index)\n\n\
+         Use the `all-index` MCP tools to find code and documents before grepping large folders:\n\
          - `list_indexes` – show available indexes\n\
          - `search_index(index_id, query, limit?, path_filter?, extensions?)` – hybrid semantic + keyword search, \
-         returns snippets with file:line; `path_filter` is a folder or glob, `extensions` e.g. [\".h\"]\n\
+         returns excerpts with their lines, page, slide or section; `path_filter` is a folder or glob, `extensions` e.g. [\".h\"]\n\
          - `reindex_path(index_id)` – re-sync an index after large changes\n\n\
          Available indexes:\n",
     );
@@ -618,7 +627,7 @@ fn agent_instructions(indexes: &[IndexConfig]) -> String {
     }
     s.push_str(
         "\nPrefer `search_index` with concrete identifiers (e.g. `UCharacterMovementComponent PhysWalking`) \
-         or a short behavioural description; open the returned files for full context.\n",
+         or a short description of what you are looking for; open the returned code files for full context.\n",
     );
     s
 }
@@ -881,7 +890,7 @@ fn on_close_requested(window: &tauri::Window, api: &tauri::CloseRequestApi) {
     let handle = app.clone();
     app.dialog()
         .message(format!("{what}. Quit anyway? A build continues where it stopped with \"Index now\"."))
-        .title("Local Code RAG")
+        .title("All-Index")
         .kind(MessageDialogKind::Warning)
         .buttons(MessageDialogButtons::OkCancelCustom("Quit".into(), "Keep running".into()))
         .show(move |quit| {

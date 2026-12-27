@@ -69,22 +69,24 @@ export function SettingsModal({
       }
     >
       <div className="space-y-4">
-        <Field label="Default model for new indexes">
-          {(id) => (
-          <select
-            id={id}
-            className="input"
-            value={s.active_embed_model}
-            onChange={(e) => setS({ ...s, active_embed_model: e.target.value })}
-          >
-            {models.map((m) => (
-              <option key={m.id} value={m.id}>
-                {m.id} [{m.dim}d · {m.max_context} ctx · {m.size_gb.toFixed(2)} GB]
-              </option>
-            ))}
-          </select>
-          )}
-        </Field>
+        {(
+          [
+            ["active_embed_model", "Default model for source code"],
+            ["document_embed_model", "Default model for documents, and for code and documents together"],
+          ] as const
+        ).map(([key, label]) => (
+          <Field key={key} label={label}>
+            {(id) => (
+              <select id={id} className="input" value={s[key]} onChange={(e) => setS({ ...s, [key]: e.target.value })}>
+                {models.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.id} [{m.dim}d · {m.max_context} ctx · {m.size_gb.toFixed(2)} GB{m.multilingual ? " · multilingual" : ""}]
+                  </option>
+                ))}
+              </select>
+            )}
+          </Field>
+        ))}
         <div>
           <Choice
             label="Execution provider"
@@ -164,7 +166,7 @@ export function SettingsModal({
           <p className="mt-1 text-xs text-zinc-500">
             By default models run in FP16 on GPU (same results, faster) and FP32 on CPU. Tick this only if your GPU is
             slow at FP16 (e.g. GTX 10-series) or shows errors. Env override:{" "}
-            <code className="font-mono">LOCAL_CODE_RAG_FP16=0|1</code>.
+            <code className="font-mono">ALL_INDEX_FP16=0|1</code>.
           </p>
         </div>
         <div className="border-t border-zinc-800 pt-4">

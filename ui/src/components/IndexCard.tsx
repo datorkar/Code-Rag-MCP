@@ -96,7 +96,7 @@ export const IndexCard = memo(function IndexCard({ ix, progress, now, onSearch, 
               { label: "Full rebuild…", hint: "Drop all chunks and index again", disabled: busy, onSelect: () => onIndex(ix, true) },
               {
                 label: "Export…",
-                hint: "Share as a .lcrag file",
+                hint: "Share as a .allindex file",
                 disabled: busy || !ix.last_indexed_at || ix.incomplete,
                 onSelect: () => onExport(ix),
               },

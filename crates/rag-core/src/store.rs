@@ -61,6 +61,10 @@ pub struct SearchHit {
     /// The file changed since it was indexed and no longer contains this text.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub outdated: bool,
+    /// Converted document: `context` says where the text is (page, slide,
+    /// headings); the lines are those of the converted text.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub document: bool,
 }
 
 pub async fn connect(paths: &Paths) -> Result<Connection> {
@@ -396,6 +400,7 @@ impl ChunkStore {
                     context: context.value(i).to_string(),
                     chunk_lines: None,
                     outdated: false,
+                    document: crate::extract::is_document(path.value(i)),
                 });
             }
         }

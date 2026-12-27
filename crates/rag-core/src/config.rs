@@ -8,6 +8,8 @@ use crate::lock::FileLock;
 use crate::paths::{write_atomic, Paths};
 
 pub const DEFAULT_EMBED_MODEL: &str = "jinaai/jina-embeddings-v2-base-code";
+/// For indexes of documents, in any language.
+pub const DEFAULT_DOCUMENT_MODEL: &str = "BAAI/bge-m3";
 /// Jina v2 reranker is trained on code retrieval as well as text.
 pub const DEFAULT_RERANKER: &str = "jinaai/jina-reranker-v2-base-multilingual";
 
@@ -81,8 +83,10 @@ pub const DEFAULT_COOLDOWN_HOURS: f64 = 5.0 / 60.0;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
-    /// Default model for newly created indexes.
+    /// Default model for new indexes of source code.
     pub active_embed_model: String,
+    /// Default model for new indexes of documents, or of code and documents.
+    pub document_embed_model: String,
     pub execution_provider: ExecutionProvider,
     /// Upper bound on chunks per ONNX batch (0 = no cap; batches are sized by
     /// `embed_token_budget`).
@@ -96,7 +100,7 @@ pub struct AppConfig {
     /// Machine load while indexing (see [`ResourceMode`]).
     pub resource_mode: ResourceMode,
     /// Troubleshooting: never use the FP16 models on GPU (e.g. GPUs with slow
-    /// FP16 such as GTX 10-series, or driver issues). `LOCAL_CODE_RAG_FP16=0|1`
+    /// FP16 such as GTX 10-series, or driver issues). `ALL_INDEX_FP16=0|1`
     /// overrides this.
     pub force_fp32: bool,
     /// Cross-encoder used to re-score hybrid results (`None` = disabled).
@@ -133,6 +137,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             active_embed_model: DEFAULT_EMBED_MODEL.into(),
+            document_embed_model: DEFAULT_DOCUMENT_MODEL.into(),
             execution_provider: ExecutionProvider::Auto,
             embed_batch_size: 0,
             embed_token_budget: 0,
@@ -359,9 +364,9 @@ impl AppConfig {
     }
 
     /// Whether FP16 models are used: on by default for GPU execution providers
-    /// (unless `force_fp32`); `LOCAL_CODE_RAG_FP16=1|0` overrides. Never on CPU.
+    /// (unless `force_fp32`); `ALL_INDEX_FP16=1|0` overrides. Never on CPU.
     pub fn fp16_enabled(&self) -> bool {
-        let wanted = match std::env::var("LOCAL_CODE_RAG_FP16").ok().as_deref().map(str::trim) {
+        let wanted = match std::env::var("ALL_INDEX_FP16").ok().as_deref().map(str::trim) {
             Some("1") | Some("true") | Some("on") => true,
             Some("0") | Some("false") | Some("off") => false,
             _ => !self.force_fp32,
@@ -447,7 +452,7 @@ mod precision_tests {
     #[test]
     fn variant_selection() {
         // Env override must not leak in from the test environment.
-        std::env::remove_var("LOCAL_CODE_RAG_FP16");
+        std::env::remove_var("ALL_INDEX_FP16");
         let mut app = AppConfig { execution_provider: ExecutionProvider::Cpu, ..Default::default() };
         let mut ix = IndexConfig::default();
         assert_eq!(ix.model_variant(&app), ModelVariant::Fp32, "FP32 on CPU");

@@ -1,4 +1,4 @@
-//! `rag-mcp`: MCP server over stdio exposing the user's local code indexes.
+//! `rag-mcp`: MCP server over stdio exposing the user's local indexes of code and documents.
 //!
 //! stdout carries JSON-RPC only — all logging goes to stderr.
 
@@ -18,7 +18,7 @@ use serde::Deserialize;
 struct SearchArgs {
     /// Index id from `list_indexes` (e.g. "ue5-runtime").
     index_id: String,
-    /// Natural-language question or code identifiers to look for.
+    /// Natural-language question, terms or code identifiers to look for.
     query: String,
     /// Maximum number of snippets to return (default 6, max 50).
     #[serde(default)]
@@ -27,7 +27,7 @@ struct SearchArgs {
     /// (`Runtime/Engine/**`, `**/*Movement*`) or a plain folder prefix (`Source/Runtime`).
     #[serde(default)]
     path_filter: Option<String>,
-    /// Optional file extensions to restrict to, e.g. [".h"] for declarations only.
+    /// Optional file extensions to restrict to, e.g. [".h"] for declarations only or [".pdf"].
     #[serde(default)]
     extensions: Option<Vec<String>>,
 }
@@ -66,8 +66,8 @@ impl RagServer {
     }
 
     #[tool(
-        annotations(title = "List code indexes", read_only_hint = true, open_world_hint = false),
-        description = "List all locally indexed codebases (id, name, root path, embedding model, chunk count, last update, status). Call this first to discover valid index_id values for search_index."
+        annotations(title = "List indexes", read_only_hint = true, open_world_hint = false),
+        description = "List all locally indexed folders of source code and documents (id, name, root path, embedding model, chunk count, last update, status). Call this first to discover valid index_id values for search_index."
     )]
     async fn list_indexes(&self) -> String {
         let infos = match self.engine.list() {
@@ -75,7 +75,7 @@ impl RagServer {
             Err(e) => return format!("Error: {e:#}"),
         };
         if infos.is_empty() {
-            return "No indexes configured. Ask the user to add one in the Local Code RAG app."
+            return "No indexes configured. Ask the user to add one in the All-Index app."
                 .into();
         }
         let mut out = String::new();
@@ -115,8 +115,8 @@ impl RagServer {
     }
 
     #[tool(
-        annotations(title = "Search code", read_only_hint = true, open_world_hint = false),
-        description = "Semantic + keyword (hybrid BM25/vector, cross-encoder reranked) search over a local code index. Returns the most relevant code excerpts with file paths and line ranges; open the file for surrounding context. Use precise identifiers (class/function names) and/or a natural-language description of the behaviour you are looking for. Narrow with path_filter (e.g. \"Runtime/Engine/**\") or extensions (e.g. [\".h\"]) when you know where to look. Each result shows its enclosing class/function. Results come from the index right away; changed files are picked up in the background, so very recent edits may be missing (a note says so when the index is old or too much changed)."
+        annotations(title = "Search indexed files", read_only_hint = true, open_world_hint = false),
+        description = "Semantic + keyword (hybrid BM25/vector, cross-encoder reranked) search over a local index of source code and/or documents (Markdown, PDF, Word, PowerPoint, Excel, HTML). Returns the most relevant excerpts with file paths and line ranges, or for documents the page, slide, sheet or heading. Use precise identifiers or terms and/or a natural-language description of what you are looking for; the query may be in another language than the documents if the index uses a multilingual model. Open code files for surrounding context; PDF and Office files are not readable as text, so search again for more of them. Narrow with path_filter (e.g. \"Runtime/Engine/**\") or extensions (e.g. [\".h\"]) when you know where to look. Each result shows its enclosing class/function or section. Results come from the index right away; changed files are picked up in the background, so very recent edits may be missing (a note says so when the index is old or too much changed)."
     )]
     async fn search_index(&self, Parameters(args): Parameters<SearchArgs>) -> String {
         let limit = args.limit.unwrap_or(6);
@@ -163,15 +163,19 @@ impl RagServer {
                 .chunk_lines
                 .map(|(a, b)| format!(", excerpt of chunk {a}-{b}"))
                 .unwrap_or_default();
-            let outdated = if h.outdated { ", file changed since indexing: open it for the current code" } else { "" };
+            let outdated = if h.outdated { ", file changed since indexing: open it for the current content" } else { "" };
             let scope = if h.context.is_empty() { String::new() } else { format!("In: `{}`\n", h.context) };
+            // Lines of a converted document mean nothing to the reader.
+            let (place, trimmed) = if h.document {
+                (String::new(), if h.chunk_lines.is_some() { ", shortened".into() } else { String::new() })
+            } else {
+                (format!(":{}-{}", h.start_line, h.end_line), trimmed)
+            };
             let _ = writeln!(
                 out,
-                "### {}. {}:{}-{}  (score {:.3}{trimmed}{outdated})\n{scope}```{}\n{}\n```\n",
+                "### {}. {}{place}  (score {:.3}{trimmed}{outdated})\n{scope}```{}\n{}\n```\n",
                 n + 1,
                 h.path,
-                h.start_line,
-                h.end_line,
                 h.score,
                 lang_hint(&h.path),
                 h.text.trim_end()
@@ -182,13 +186,13 @@ impl RagServer {
 
     #[tool(
         annotations(
-            title = "Update code index",
+            title = "Update index",
             read_only_hint = false,
             destructive_hint = false,
             idempotent_hint = true,
             open_world_hint = false
         ),
-        description = "Re-synchronise a local code index with the files on disk (incremental: only new/modified/deleted files are processed). Large updates can take several minutes. First builds and full rebuilds are refused here: ask the user to run them in the Local Code RAG app."
+        description = "Re-synchronise a local index with the files on disk (incremental: only new/modified/deleted files are processed). Large updates can take several minutes. First builds and full rebuilds are refused here: ask the user to run them in the All-Index app."
     )]
     async fn reindex_path(&self, Parameters(args): Parameters<ReindexArgs>) -> String {
         let opts = SyncOptions {
@@ -201,7 +205,10 @@ impl RagServer {
                 "Index '{}' synced in {:.1}s{}: scanned {} files (+{} added, ~{} modified, -{} removed), embedded {} chunks ({} reused), {} chunks total.",
                 r.index_id,
                 r.duration_secs,
-                if r.files_unreadable > 0 { format!(" ({} files could not be read)", r.files_unreadable) } else { String::new() },
+                match (r.files_unreadable, r.files_no_text) {
+                    (0, 0) => String::new(),
+                    (a, b) => format!(" ({a} files could not be read, {b} have no usable text)"),
+                },
                 r.files_scanned,
                 r.files_added,
                 r.files_modified,
@@ -219,11 +226,12 @@ impl RagServer {
 impl ServerHandler for RagServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("local-code-rag", env!("CARGO_PKG_VERSION")))
+            .with_server_info(Implementation::new("all-index", env!("CARGO_PKG_VERSION")))
             .with_instructions(
-                "Local semantic code search. Call list_indexes to discover index ids, then \
-                 search_index(index_id, query) to retrieve relevant code snippets with file paths \
-                 and line numbers. Prefer this over grepping large codebases such as engine source.",
+                "Local semantic search in the user's source code and documents. Call list_indexes to discover index ids, then \
+                 search_index(index_id, query) to retrieve relevant excerpts with file paths \
+                 and line numbers, pages or sections. Prefer this over grepping large codebases such as engine source, and \
+                 use it for PDF and Office files, which grep can't read.",
             )
     }
 }

@@ -71,6 +71,10 @@ pub fn walk(cfg: &IndexConfig, cancel: &AtomicBool) -> Result<Vec<WalkedFile>> {
             continue;
         }
         let path = entry.path();
+        // Lock files of documents that are open in Office.
+        if entry.file_name().to_string_lossy().starts_with("~$") {
+            continue;
+        }
         let ext_ok = path
             .extension()
             .map(|x| exts.contains(&x.to_string_lossy().to_ascii_lowercase()))
@@ -83,7 +87,12 @@ pub fn walk(cfg: &IndexConfig, cancel: &AtomicBool) -> Result<Vec<WalkedFile>> {
             continue;
         }
         let Ok(meta) = entry.metadata() else { continue };
-        if meta.len() > cfg.max_file_bytes || meta.len() == 0 {
+        let max = if crate::extract::is_document(&rel) {
+            cfg.max_file_bytes.max(crate::extract::MAX_DOCUMENT_BYTES)
+        } else {
+            cfg.max_file_bytes
+        };
+        if meta.len() > max || meta.len() == 0 {
             continue;
         }
         let mtime_ns = meta

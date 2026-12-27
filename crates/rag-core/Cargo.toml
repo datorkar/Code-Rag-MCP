@@ -33,6 +33,14 @@ futures = "0.3"
 rayon = "1"
 zstd = "0.13"
 
+# Document text (see src/extract.rs). zip and quick-xml: same versions as calamine.
+pdf-extract = "0.12"
+calamine = { version = "0.41", features = ["chrono"] }
+quick-xml = "0.42"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+htmd = "0.8"
+encoding_rs = "0.8"
+
 fastembed = { version = "7.7", default-features = false, features = ["hf-hub-native-tls"] }
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "api-24"] }
 libloading = { version = "0.9", optional = true }
@@ -42,7 +50,7 @@ hf-hub = { version = "0.5", default-features = false, features = ["ureq", "nativ
 # Arrow types come from lancedb::arrow so versions can never diverge.
 lancedb = "0.41"
 
-text-splitter = { version = "0.33", features = ["code"] }
+text-splitter = { version = "0.33", features = ["code", "markdown"] }
 tree-sitter = "0.27"
 tree-sitter-cpp = "0.23"
 tree-sitter-rust = "0.24"

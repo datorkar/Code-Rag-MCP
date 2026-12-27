@@ -8,16 +8,16 @@
 //! <root>/models/            (FastEmbed ONNX cache)
 //! ```
 //!
-//! `<root>` is `%APPDATA%\local-code-rag` on Windows, `~/.local/share/local-code-rag`
-//! on Linux and `~/Library/Application Support/local-code-rag` on macOS. It can be
-//! overridden with the `LOCAL_CODE_RAG_HOME` environment variable.
+//! `<root>` is `%APPDATA%\all-index` on Windows, `~/.local/share/all-index`
+//! on Linux and `~/Library/Application Support/all-index` on macOS. It can be
+//! overridden with the `ALL_INDEX_HOME` environment variable.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-pub const APP_DIR_NAME: &str = "local-code-rag";
-pub const HOME_ENV: &str = "LOCAL_CODE_RAG_HOME";
+pub const APP_DIR_NAME: &str = "all-index";
+pub const HOME_ENV: &str = "ALL_INDEX_HOME";
 
 #[derive(Debug, Clone)]
 pub struct Paths {

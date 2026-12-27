@@ -3,7 +3,7 @@
 //! via the GPU path (DirectML / vendor EP; reported, not required — CI runners
 //! have no GPU). Run with:
 //!   node scripts/fetch-winml.mjs
-//!   set LOCAL_CODE_RAG_WINML_DIR=<repo>\src-tauri\binaries\winml
+//!   set ALL_INDEX_WINML_DIR=<repo>\src-tauri\binaries\winml
 //!   cargo test -p rag-core --features winml --test winml_smoke -- --ignored --nocapture
 #![cfg(all(feature = "winml", windows))]
 

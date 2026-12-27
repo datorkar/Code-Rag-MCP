@@ -5,7 +5,7 @@ import type { ExportMeta, IndexInfo } from "../types";
 import { slugify } from "../presets";
 import { Field, Modal } from "./Modal";
 
-const FILTER = [{ name: "Code RAG index", extensions: ["lcrag"] }];
+const FILTER = [{ name: "All-Index export", extensions: ["allindex"] }];
 const mb = (b: number) => `${(b / 1e6).toFixed(b > 1e8 ? 0 : 1)} MB`;
 
 export function ExportModal({ ix, onClose }: { ix: IndexInfo; onClose: () => void }) {
@@ -14,7 +14,7 @@ export function ExportModal({ ix, onClose }: { ix: IndexInfo; onClose: () => voi
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
   const run = async () => {
-    const path = await save({ defaultPath: `${ix.id}.lcrag`, filters: FILTER });
+    const path = await save({ defaultPath: `${ix.id}.allindex`, filters: FILTER });
     if (!path) return;
     setBusy(true);
     setMsg(null);
@@ -45,7 +45,7 @@ export function ExportModal({ ix, onClose }: { ix: IndexInfo; onClose: () => voi
       }
     >
       <p className="mb-3 text-sm text-zinc-400">
-        Saves the built index ({ix.chunk_count.toLocaleString()} chunks) as one compressed <code className="font-mono">.lcrag</code>{" "}
+        Saves the built index ({ix.chunk_count.toLocaleString()} chunks) as one compressed <code className="font-mono">.allindex</code>{" "}
         file that others can import instead of indexing from scratch. Vectors are stored in FP16 (same search results, half
         the size). The file contains the source text — only share it with people allowed to have that source.
       </p>
@@ -138,7 +138,7 @@ export function ImportModal({ onClose, onImported }: { onClose: () => void; onIm
         <Field label="Export file">
           {(fid) => (
           <div className="flex gap-2">
-            <input id={fid} className="input font-mono" readOnly value={file ?? ""} placeholder="something.lcrag" />
+            <input id={fid} className="input font-mono" readOnly value={file ?? ""} placeholder="something.allindex" />
             <button className="btn-ghost shrink-0" onClick={pickFile}>
               Browse…
             </button>

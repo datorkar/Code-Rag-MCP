@@ -35,7 +35,7 @@ jobs:
             ort: bundled # static ORT + CUDA 13 EP
     runs-on: ${{ matrix.os }}
     env:
-      LOCAL_CODE_RAG_WINML_DIR: ${{ github.workspace }}/src-tauri/binaries/winml
+      ALL_INDEX_WINML_DIR: ${{ github.workspace }}/src-tauri/binaries/winml
       # Linux: per-crate compile cache (sccache, GitHub Actions cache).
       # Windows: sccache cannot handle Cargo's long rustc command lines
       # (os error 206), so the target dir is cached by rust-cache instead.
@@ -112,7 +112,7 @@ jobs:
       - run: npx tauri build
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: local-code-rag-windows-ml
+          name: all-index-windows-ml
           path: target/release/bundle/**
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

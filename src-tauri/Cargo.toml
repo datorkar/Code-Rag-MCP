@@ -1,5 +1,5 @@
 [package]
-name = "local-code-rag"
+name = "all-index"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -7,7 +7,7 @@ rust-version.workspace = true
 description = "Desktop manager for local semantic code indexes"
 
 [lib]
-name = "local_code_rag_lib"
+name = "all_index_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]

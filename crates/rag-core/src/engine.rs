@@ -255,7 +255,7 @@ impl Engine {
                     let (note, first, max) = if e.is::<SyncTooLarge>() {
                         let note = format!(
                             "index not auto-updated: {e}; results may be out of date. \
-                             Ask the user to run \"Index now\" in the Local Code RAG app."
+                             Ask the user to run \"Index now\" in the All-Index app."
                         );
                         (note, 10 * 60, 2 * 3600)
                     } else {
@@ -355,23 +355,23 @@ impl Engine {
         let mut ix = ix;
         if !state.fingerprint.is_empty() && state.fingerprint != ix.fingerprint() {
             ix = ix.as_built(&state.fingerprint).ok_or_else(|| {
-                anyhow!("index '{id}' was built by an older version; ask the user to run \"Full rebuild\" in the Local Code RAG app")
+                anyhow!("index '{id}' was built by an older version; ask the user to run \"Full rebuild\" in the All-Index app")
             })?;
             notes.push("the index settings changed after it was built; results use the old index until the user rebuilds it".into());
         }
         if state.building && _guard.is_some() {
             notes.push(
                 "the last full build of this index was interrupted, so results are incomplete. \
-                 Ask the user to run \"Index now\" in the Local Code RAG app."
+                 Ask the user to run \"Index now\" in the All-Index app."
                     .into(),
             );
         }
         let emb = {
             let (model, ep, dir) = (ix.embed_model.clone(), app.execution_provider, self.paths.models_dir());
-            let chunk_size = embedder::model_spec(&ix.embed_model)
-                .map(|m| ix.chunk_size.min(m.max_chunk_chars))
-                .unwrap_or(ix.chunk_size);
-            let max_len = embedder::max_length_for_chunk_size(chunk_size);
+            let (chunk_size, multilingual) = embedder::model_spec(&ix.embed_model)
+                .map(|m| (ix.chunk_size.min(m.max_chunk_chars), m.multilingual))
+                .unwrap_or((ix.chunk_size, false));
+            let max_len = embedder::max_length_for_chunk_size(chunk_size, multilingual);
             let variant = ix.model_variant(&app);
             let threads = app.intra_threads();
             tokio::task::spawn_blocking(move || embedder::cached(&model, ep, &dir, max_len, variant, threads)).await??
@@ -524,18 +524,14 @@ impl SearchFilter {
 
 /// Source files read while preparing results.
 #[derive(Default)]
-struct SourceLines(HashMap<String, Option<Vec<String>>>);
+struct SourceLines(HashMap<String, Option<Arc<Vec<String>>>>);
 
 impl SourceLines {
     fn get(&mut self, root: &Path, rel: &str) -> Option<&Vec<String>> {
         self.0
             .entry(rel.to_string())
-            .or_insert_with(|| {
-                std::fs::read(root.join(rel))
-                    .ok()
-                    .map(|b| String::from_utf8_lossy(&b).lines().map(str::to_string).collect())
-            })
-            .as_ref()
+            .or_insert_with(|| crate::extract::read_lines(rel, &root.join(rel)))
+            .as_deref()
     }
 }
 
@@ -586,6 +582,8 @@ fn merge_adjacent(hits: Vec<SearchHit>, root: &Path, limit: usize) -> Vec<Search
             k.path == h.path
                 && !k.outdated
                 && !h.outdated
+                // A document passage keeps its page / section.
+                && (!h.document || k.context == h.context)
                 && h.start_line <= k.end_line + 1
                 && h.end_line + 1 >= k.start_line
         });
@@ -638,6 +636,7 @@ mod search_tests {
             context: String::new(),
             chunk_lines: None,
             outdated: false,
+            document: false,
         };
         let hits = vec![hit("a.cpp", 10, 15, 0.9), hit("b.cpp", 1, 5, 0.8), hit("a.cpp", 14, 20, 0.7), hit("a.cpp", 25, 28, 0.6)];
         let out = merge_adjacent(hits, dir.path(), 5);
@@ -661,6 +660,7 @@ mod search_tests {
             context: String::new(),
             chunk_lines: None,
             outdated: false,
+            document: false,
         };
         let out = merge_adjacent(
             vec![hit("a.cpp", 1, 2, "one\r\ntwo"), hit("a.cpp", 3, 5, "three\r\nfour\r\nfive"), hit("gone.cpp", 1, 1, "x")],

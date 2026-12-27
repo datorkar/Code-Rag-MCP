@@ -174,7 +174,7 @@ export default function App() {
     <div className="flex h-full flex-col">
       <header className="flex items-center justify-between border-b border-zinc-800 px-5 py-3">
         <div>
-          <h1 className="text-lg font-semibold tracking-tight text-zinc-50">Local Code RAG</h1>
+          <h1 className="text-lg font-semibold tracking-tight text-zinc-50">All-Index</h1>
           <p className="text-xs text-zinc-500">
             {indexes.length} index{indexes.length === 1 ? "" : "es"} · {totalChunks.toLocaleString()} chunks
           </p>
@@ -227,8 +227,8 @@ export default function App() {
           <div className="mx-auto mt-24 max-w-md text-center">
             <h2 className="text-base font-medium text-zinc-200">No indexes yet</h2>
             <p className="mt-1 text-sm text-zinc-500">
-              Add a source folder (your Unreal project, engine headers, …). It is chunked, embedded locally and
-              made searchable for your coding agents.
+              Add a folder with code or documents (your Unreal project, engine source, design documents, …). It is indexed on
+              this PC and made searchable for your agents.
             </p>
             <button
               className="btn-primary mt-4"
@@ -272,6 +272,7 @@ export default function App() {
           initial={editing.ix}
           isNew={editing.isNew}
           models={models}
+          settings={settings}
           onClose={() => setEditing(null)}
           onSave={saveIndex}
         />

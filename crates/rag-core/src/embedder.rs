@@ -26,6 +26,8 @@ pub struct ModelSpec {
     pub size_gb: f32,
     /// Shown first in the GUI.
     pub recommended: bool,
+    /// Trained on many languages (the others: English, or English and code).
+    pub multilingual: bool,
 }
 
 /// Aliases for upstream repo names that FastEmbed serves from mirror repos.
@@ -41,12 +43,26 @@ const ALIASES: &[(&str, EmbeddingModel)] = &[
 /// - bge-small-en-v1.5: ~5x faster, 512 ctx; for very large codebases / laptops.
 /// - gte-base-en-v1.5: strong general retrieval, 8k context, no prefixes.
 /// - modernbert-embed-large: best quality (code in pre-training), 8k, slowest.
+/// - bge-m3: documents in any language, 8k context. Default for documents.
+/// - multilingual-e5-small: the same for laptops; 512 ctx.
 const RECOMMENDED: &[EmbeddingModel] = &[
     EmbeddingModel::JinaEmbeddingsV2BaseCode,
     EmbeddingModel::BGESmallENV15,
     EmbeddingModel::GTEBaseENV15,
     EmbeddingModel::ModernBertEmbedLarge,
+    EmbeddingModel::BGEM3,
+    EmbeddingModel::MultilingualE5Small,
 ];
+
+fn is_multilingual(m: &EmbeddingModel) -> bool {
+    use EmbeddingModel::*;
+    matches!(
+        m,
+        BGEM3 | MultilingualE5Small | MultilingualE5Base | MultilingualE5Large | ParaphraseMLMiniLML12V2
+            | ParaphraseMLMiniLML12V2Q | ParaphraseMLMpnetBaseV2 | EmbeddingGemma300M | EmbeddingGemma300MQ
+            | EmbeddingGemma300MQ4
+    )
+}
 
 /// Download size in GB. From FastEmbed's supported-models page where the repo
 /// matches the one the Rust crate loads; otherwise ≈ FP32 parameters × 4 bytes.
@@ -121,7 +137,7 @@ fn max_context(m: &EmbeddingModel) -> usize {
     match m {
         JinaEmbeddingsV2BaseCode | JinaEmbeddingsV2BaseEN | NomicEmbedTextV1 | NomicEmbedTextV15
         | NomicEmbedTextV15Q | GTEBaseENV15 | GTEBaseENV15Q | GTELargeENV15 | GTELargeENV15Q
-        | ModernBertEmbedLarge => 8192,
+        | ModernBertEmbedLarge | BGEM3 => 8192,
         EmbeddingGemma300M | EmbeddingGemma300MQ | EmbeddingGemma300MQ4 | SnowflakeArcticEmbedMLong
         | SnowflakeArcticEmbedMLongQ => 2048,
         AllMpnetBaseV2 => 384,
@@ -160,6 +176,7 @@ pub fn supported_models() -> Vec<ModelSpec> {
             description: info.description.clone(),
             size_gb: size_gb(&info.model),
             recommended: RECOMMENDED.contains(&info.model),
+            multilingual: is_multilingual(&info.model),
         })
         .collect();
     // Recommended first (fixed order), then by dimensions, context, size (ascending).
@@ -211,6 +228,7 @@ pub fn model_spec(name: &str) -> Result<ModelSpec> {
         description: info.description.clone(),
         size_gb: size_gb(&model),
         recommended: RECOMMENDED.contains(&model),
+        multilingual: is_multilingual(&model),
     })
 }
 
@@ -462,8 +480,9 @@ pub fn max_chunk_chars(max_context_tokens: usize) -> usize {
 }
 
 /// Token budget derived from chunk size (~3 chars/token for code, plus headroom).
-pub fn max_length_for_chunk_size(chunk_size: usize) -> usize {
-    (chunk_size / 3 + 96).next_power_of_two().clamp(256, 8192)
+/// Languages without spaces need up to twice the tokens.
+pub fn max_length_for_chunk_size(chunk_size: usize, multilingual: bool) -> usize {
+    (chunk_size / if multilingual { 2 } else { 3 } + 96).next_power_of_two().clamp(256, 8192)
 }
 
 #[cfg(test)]
@@ -500,7 +519,8 @@ mod tests {
         let rest: Vec<_> = specs.iter().filter(|s| !s.recommended).collect();
         let key = |s: &ModelSpec| (s.dim, s.max_context, s.size_gb);
         assert!(rest.windows(2).all(|w| key(w[0]) <= key(w[1])));
-        assert_eq!(specs.iter().filter(|s| s.recommended).count(), 4);
+        assert_eq!(specs.iter().filter(|s| s.recommended).count(), 6);
+        assert!(model_spec(crate::config::DEFAULT_DOCUMENT_MODEL).unwrap().multilingual);
     }
 }
 

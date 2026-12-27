@@ -550,7 +550,7 @@ mod tests {
         let f = put(env.home.join(".codex/config.toml"), toml);
         env.connect("codex", &exe).unwrap();
         let t = std::fs::read_to_string(&f).unwrap();
-        assert!(t.contains("# my settings\nmodel = \"x\" # fast") && t.contains("[mcp_servers.local-code-rag]"), "{t}");
+        assert!(t.contains("# my settings\nmodel = \"x\" # fast") && t.contains("[mcp_servers.all-index]"), "{t}");
         env.disconnect("codex").unwrap();
         assert_eq!(std::fs::read_to_string(&f).unwrap(), toml);
         // Inline tables are valid too.
@@ -564,7 +564,7 @@ mod tests {
         let (_d, env, exe) = env();
         let f = put(
             env.home.join(".copilot/mcp-config.json"),
-            r#"{"mcpServers":{"local-code-rag":{"command":"C:\\old.exe","tools":["search_index"],"env":{"A":"b"}}}}"#,
+            r#"{"mcpServers":{"all-index":{"command":"C:\\old.exe","tools":["search_index"],"env":{"A":"b"}}}}"#,
         );
         env.connect("copilot", &exe).unwrap();
         let v: Value = serde_json::from_str(&std::fs::read_to_string(f).unwrap()).unwrap();

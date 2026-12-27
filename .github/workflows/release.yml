@@ -97,8 +97,8 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           $exe = Get-ChildItem target/release/bundle/nsis/*-setup.exe | Select-Object -First 1
           $msi = Get-ChildItem target/release/bundle/msi/*.msi | Select-Object -First 1
-          Copy-Item $exe.FullName "dist/LocalCodeRAG_${ver}_x64-setup.exe"
-          Copy-Item $msi.FullName "dist/LocalCodeRAG_${ver}_x64.msi"
+          Copy-Item $exe.FullName "dist/AllIndex_${ver}_x64-setup.exe"
+          Copy-Item $msi.FullName "dist/AllIndex_${ver}_x64.msi"
           # Stand-alone MCP server (for use without the app).
           New-Item -ItemType Directory -Force dist-mcp | Out-Null
           Copy-Item target/release/rag-mcp.exe dist-mcp/
@@ -143,12 +143,12 @@ jobs:
           if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
             echo "::error::Secret TAURI_SIGNING_PRIVATE_KEY is missing in the 'release' environment."; exit 1
           fi
-          node_modules/.bin/tauri signer sign "dist/LocalCodeRAG_${TAG#v}_x64-setup.exe" > /dev/null
+          node_modules/.bin/tauri signer sign "dist/AllIndex_${TAG#v}_x64-setup.exe" > /dev/null
       - name: verify signature + write latest.json
         env:
           UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}
         run: |
-          exe="LocalCodeRAG_${TAG#v}_x64-setup.exe"
+          exe="AllIndex_${TAG#v}_x64-setup.exe"
           node scripts/verify-update.mjs "dist/$exe"
           jq -n --arg version "${TAG#v}" --arg sig "$(cat "dist/$exe.sig")" \
             --arg notes "https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG" \
@@ -164,4 +164,4 @@ jobs:
         run: |
           node scripts/release-notes.mjs "${TAG#v}" > notes.md
           gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "Local Code RAG $TAG" --notes-file notes.md
+            --title "All-Index $TAG" --notes-file notes.md

@@ -43,10 +43,14 @@ export interface ModelSpec {
   description: string;
   size_gb: number;
   recommended: boolean;
+  multilingual: boolean;
 }
 
 export interface GlobalSettings {
+  /** Default for indexes of source code. */
   active_embed_model: string;
+  /** Default for indexes of documents, or of both. */
+  document_embed_model: string;
   execution_provider: ExecutionProvider;
   embed_batch_size: number;
   embed_token_budget: number;
@@ -74,6 +78,7 @@ export interface HardwareSummary {
   recommendation: {
     tier: "gpu" | "small_gpu" | "integrated" | "cpu";
     model: string;
+    document_model: string;
     precision: "standard" | "int8";
     resource_mode: "auto" | "max" | "low";
     reason: string;
@@ -140,6 +145,8 @@ export interface SearchHit {
   context?: string;
   /** The file no longer contains this text. */
   outdated?: boolean;
+  /** Converted document: `context` names the page or section, lines mean nothing. */
+  document?: boolean;
 }
 
 export interface SearchOutcome {

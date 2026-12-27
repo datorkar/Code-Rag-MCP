@@ -1,6 +1,9 @@
 import type { GlobalSettings, IndexConfig, ModelSpec } from "./types";
 
+const DOCUMENT_EXTENSIONS = [".md", ".txt", ".pdf", ".docx", ".pptx", ".xlsx", ".html", ".htm"];
+
 export const EXTENSION_PRESETS: Record<string, string[]> = {
+  Documents: DOCUMENT_EXTENSIONS,
   "Unreal Project": [".cpp", ".h", ".cs", ".usf", ".ush", ".ini"],
   "Unreal Engine Headers": [".h", ".hpp", ".inl"],
   "Rust / C++": [".rs", ".cpp", ".cc", ".h", ".hpp", ".toml"],
@@ -43,6 +46,33 @@ export const DEFAULT_INDEX = {
   chunk_count: 0,
 };
 
+export type ContentType = "code" | "documents" | "both";
+
+/** What the index is for decides file types, ignored folders and model. */
+export function applyContentType(
+  ix: IndexConfig,
+  type: ContentType,
+  settings: GlobalSettings | null,
+  models: ModelSpec[],
+): IndexConfig {
+  const embed_model =
+    type === "code"
+      ? (settings?.active_embed_model ?? DEFAULT_INDEX.embed_model)
+      : (settings?.document_embed_model ?? "BAAI/bge-m3");
+  const max = models.find((m) => m.id === embed_model)?.max_chunk_chars ?? Infinity;
+  const chunk_size = Math.min(DEFAULT_INDEX.chunk_size, max);
+  const code = DEFAULT_INDEX.allowed_extensions;
+  return {
+    ...ix,
+    embed_model,
+    chunk_size,
+    chunk_overlap: Math.min(DEFAULT_INDEX.chunk_overlap, Math.floor(chunk_size / 10)),
+    allowed_extensions:
+      type === "code" ? code : type === "documents" ? DOCUMENT_EXTENSIONS : [...code, ...DOCUMENT_EXTENSIONS],
+    ignore_dirs: type === "documents" ? [] : DEFAULT_INDEX.ignore_dirs,
+  };
+}
+
 export function slugify(s: string): string {
   return s
     .toLowerCase()
@@ -50,18 +80,10 @@ export function slugify(s: string): string {
     .replace(/^-+|-+$/g, "");
 }
 
-/** Defaults for a new index, with chunks no longer than the model can read. */
+/** Defaults for a new index. */
 export function newIndexConfig(settings: GlobalSettings | null, models: ModelSpec[]): IndexConfig {
-  const id = settings?.active_embed_model ?? DEFAULT_INDEX.embed_model;
-  const max = models.find((m) => m.id === id)?.max_chunk_chars ?? Infinity;
-  const size = Math.min(DEFAULT_INDEX.chunk_size, max);
-  return {
-    ...DEFAULT_INDEX,
-    embed_model: id,
-    precision: settings?.default_precision ?? DEFAULT_INDEX.precision,
-    chunk_size: size,
-    chunk_overlap: Math.min(DEFAULT_INDEX.chunk_overlap, Math.floor(size / 10)),
-  };
+  const precision = settings?.default_precision ?? DEFAULT_INDEX.precision;
+  return applyContentType({ ...DEFAULT_INDEX, precision }, "code", settings, models);
 }
 
 export function fmtBytes(b: number): string {

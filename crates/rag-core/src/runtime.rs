@@ -31,7 +31,7 @@ compile_error!("features `bundled` and `winml` are mutually exclusive");
 pub const FLAVOUR: &str = if cfg!(feature = "winml") { "winml" } else { "bundled" };
 
 /// Env var overriding where the Windows ML DLLs are looked up.
-pub const WINML_DIR_ENV: &str = "LOCAL_CODE_RAG_WINML_DIR";
+pub const WINML_DIR_ENV: &str = "ALL_INDEX_WINML_DIR";
 
 struct State {
     env: Environment,
@@ -64,7 +64,7 @@ pub struct RuntimeInfo {
     pub vendor_gpu: bool,
 }
 
-/// Directory holding the Windows ML DLLs: `$LOCAL_CODE_RAG_WINML_DIR`, the
+/// Directory holding the Windows ML DLLs: `$ALL_INDEX_WINML_DIR`, the
 /// directory of `$ORT_DYLIB_PATH`, or the executable's directory.
 #[cfg(feature = "winml")]
 pub fn winml_dir() -> Result<PathBuf> {
@@ -97,7 +97,7 @@ fn build_state() -> Result<State> {
         tracing::info!("loading Windows ML ONNX Runtime from {}", dll.display());
         let env = ort::init_from(&dll)
             .map_err(|e| anyhow!("loading {}: {e}", dll.display()))?
-            .with_name("local-code-rag")
+            .with_name("all-index")
             .build()
             .context("creating ONNX Runtime environment")?;
         let state = State { env, registered: Mutex::new(Vec::new()), dll_dir: Some(dir) };
@@ -108,7 +108,7 @@ fn build_state() -> Result<State> {
     }
     #[cfg(not(feature = "winml"))]
     {
-        let env = ort::init().with_name("local-code-rag").build().context("creating ONNX Runtime environment")?;
+        let env = ort::init().with_name("all-index").build().context("creating ONNX Runtime environment")?;
         Ok(State { env, registered: Mutex::new(Vec::new()), dll_dir: None })
     }
 }

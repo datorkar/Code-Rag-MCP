@@ -108,6 +108,7 @@ mod tests {
             context: String::new(),
             chunk_lines: None,
             outdated: false,
+            document: false,
         };
         let t = trim_hit(hit, "PhysWalking", 20);
         assert_eq!(t.text.lines().count(), 20);

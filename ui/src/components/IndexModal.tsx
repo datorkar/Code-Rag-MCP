@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { api } from "../api";
-import type { IndexConfig, IndexPreview, ModelSpec } from "../types";
-import { EXTENSION_PRESETS, fmtBytes, fmtCooldown, IGNORE_PRESETS, INCLUDE_PRESETS, slugify } from "../presets";
+import type { GlobalSettings, IndexConfig, IndexPreview, ModelSpec } from "../types";
+import { applyContentType, type ContentType, EXTENSION_PRESETS, fmtBytes, fmtCooldown, IGNORE_PRESETS, INCLUDE_PRESETS, slugify } from "../presets";
 import { ChipInput } from "./ChipInput";
 import { Choice, Field, Modal } from "./Modal";
 
@@ -10,12 +10,14 @@ interface Props {
   initial: IndexConfig;
   isNew: boolean;
   models: ModelSpec[];
+  settings: GlobalSettings | null;
   onClose: () => void;
   onSave: (ix: IndexConfig, rebuild: boolean) => Promise<void>;
 }
 
-export function IndexModal({ initial, isNew, models, onClose, onSave }: Props) {
+export function IndexModal({ initial, isNew, models, settings, onClose, onSave }: Props) {
   const [ix, setIx] = useState<IndexConfig>(initial);
+  const [type, setType] = useState<ContentType>("code");
   const [idTouched, setIdTouched] = useState(!isNew);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -100,6 +102,26 @@ export function IndexModal({ initial, isNew, models, onClose, onSave }: Props) {
       }
     >
       <div className="grid grid-cols-2 gap-4">
+        {isNew && (
+          <div className="col-span-2">
+            <Choice
+              label="What is in this folder?"
+              value={type}
+              options={
+                [
+                  ["code", "Source code"],
+                  ["documents", "Documents"],
+                  ["both", "Code and documents"],
+                ] as const
+              }
+              onChange={(t) => {
+                setType(t);
+                setIx((p) => applyContentType(p, t, settings, models));
+              }}
+            />
+            <p className="mt-1 text-xs text-zinc-500">Sets the file types, ignored folders and model below. You can still change them.</p>
+          </div>
+        )}
         <Field label="Name">
           {(id) => (
             <input
@@ -153,7 +175,7 @@ export function IndexModal({ initial, isNew, models, onClose, onSave }: Props) {
               id={id}
               className="input"
               value={ix.description ?? ""}
-              placeholder="Gameplay code for project X"
+              placeholder={type === "documents" ? "Design documents for project X" : "Gameplay code for project X"}
               onChange={(e) => set("description", e.target.value || null)}
             />
           )}
@@ -181,7 +203,7 @@ export function IndexModal({ initial, isNew, models, onClose, onSave }: Props) {
                     .filter((m) => m.recommended)
                     .map((m) => (
                       <option key={m.id} value={m.id}>
-                        {m.id} [{m.dim}d · {m.max_context} ctx · {m.size_gb.toFixed(2)} GB]
+                        {m.id} [{m.dim}d · {m.max_context} ctx · {m.size_gb.toFixed(2)} GB{m.multilingual ? " · multilingual" : ""}]
                       </option>
                     ))}
                 </optgroup>
@@ -190,7 +212,7 @@ export function IndexModal({ initial, isNew, models, onClose, onSave }: Props) {
                     .filter((m) => !m.recommended)
                     .map((m) => (
                       <option key={m.id} value={m.id}>
-                        {m.id} [{m.dim}d · {m.max_context} ctx · {m.size_gb.toFixed(2)} GB]
+                        {m.id} [{m.dim}d · {m.max_context} ctx · {m.size_gb.toFixed(2)} GB{m.multilingual ? " · multilingual" : ""}]
                       </option>
                     ))}
                 </optgroup>
@@ -212,7 +234,7 @@ export function IndexModal({ initial, isNew, models, onClose, onSave }: Props) {
               id={id}
               values={ix.allowed_extensions}
               onChange={(v) => set("allowed_extensions", v)}
-              placeholder=".cpp .h .usf"
+              placeholder=".cpp .h .pdf .docx"
               presets={EXTENSION_PRESETS}
               normalize={(s) => (s ? (s.startsWith(".") ? s : `.${s}`).toLowerCase() : s)}
             />

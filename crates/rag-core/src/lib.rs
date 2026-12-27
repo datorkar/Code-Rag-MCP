@@ -1,5 +1,5 @@
-//! Shared engine for local semantic code search: config, gitignore-aware
-//! walking, blake3 manifests, tree-sitter chunking, FastEmbed embeddings and
+//! Shared engine for local semantic search in code and documents: config, gitignore-aware
+//! walking, blake3 manifests, text extraction, tree-sitter / Markdown chunking, FastEmbed embeddings and
 //! LanceDB hybrid (vector + BM25) search.
 
 pub mod agents;
@@ -12,6 +12,7 @@ pub mod download;
 pub mod embedder;
 pub mod hardware;
 pub mod engine;
+pub mod extract;
 pub mod idents;
 pub mod lock;
 pub mod manifest;

@@ -1,4 +1,4 @@
-//! Export / import of a built index as a single `.lcrag` file, so large
+//! Export / import of a built index as a single `.allindex` file, so large
 //! codebases (engine source, Linux kernel, ...) can be shared instead of
 //! re-embedded from scratch.
 //!
@@ -34,12 +34,12 @@ use crate::manifest::Manifest;
 use crate::paths::Paths;
 use crate::store::{self, ChunkStore};
 
-const MAGIC: &[u8; 8] = b"LCRAG\x00\x01\n";
+const MAGIC: &[u8; 8] = b"ALLIX\x00\x01\n";
 /// 2: chunks carry `context` + `fts_text`; manifest carries `boilerplate`.
 pub const FORMAT: u32 = 2;
 /// Bump when chunk boundaries change (tree-sitter grammars, splitter logic).
-pub const CHUNKER_VERSION: u32 = 2;
-pub const EXTENSION: &str = "lcrag";
+pub const CHUNKER_VERSION: u32 = 3;
+pub const EXTENSION: &str = "allindex";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportMeta {
@@ -128,11 +128,11 @@ pub fn inspect(path: &Path) -> Result<ExportMeta> {
 
 fn open_reader(path: &Path) -> Result<zstd::Decoder<'static, BufReader<std::fs::File>>> {
     let f = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    let mut r = zstd::Decoder::new(f).context("not a .lcrag file (zstd)")?;
+    let mut r = zstd::Decoder::new(f).context("not a .allindex file (zstd)")?;
     let mut magic = [0u8; 8];
-    r.read_exact(&mut magic).context("not a .lcrag file")?;
+    r.read_exact(&mut magic).context("not a .allindex file")?;
     if &magic != MAGIC {
-        bail!("not a .lcrag file");
+        bail!("not a .allindex file");
     }
     Ok(r)
 }
@@ -194,7 +194,7 @@ pub async fn export_index(paths: &Paths, index_id: &str, out: &Path, label: Opti
         building: false,
     };
 
-    let tmp = out.with_extension("lcrag.part");
+    let tmp = out.with_extension("allindex.part");
     let f = std::fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
     let mut z = zstd::Encoder::new(BufWriter::new(f), 3)?;
     z.write_all(MAGIC)?;
@@ -358,7 +358,7 @@ async fn import_chunks(
         texts
             .par_iter()
             .filter_map(|(rel, list)| {
-                let local = std::fs::read(root.join(rel)).ok().map(|b| String::from_utf8_lossy(&b).into_owned());
+                let local = crate::extract::read_text(rel, &root.join(rel)).ok();
                 let ok = local.is_some_and(|s| {
                     // Scope labels are whitespace-collapsed source text.
                     let flat = s.split_whitespace().collect::<Vec<_>>().join(" ");

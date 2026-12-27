@@ -13,6 +13,7 @@ use serde::Serialize;
 use crate::chunker::{chunk_file, Chunk};
 use crate::config::AppConfig;
 use crate::embedder;
+use crate::extract::{self, ReadError};
 use crate::lock::FileLock;
 use crate::manifest::{self, Manifest};
 use crate::paths::Paths;
@@ -83,7 +84,7 @@ pub struct SyncOptions {
 /// Returned by a capped sync that would be too large to run inline.
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum SyncTooLarge {
-    #[error("index needs a full (re)build, which only runs in the Local Code RAG app")]
+    #[error("index needs a full (re)build, which only runs in the All-Index app")]
     FullRebuild,
     #[error("{changed} files changed (auto-sync limit is {cap})")]
     TooManyFiles { changed: usize, cap: usize },
@@ -128,6 +129,8 @@ pub struct SyncReport {
     pub files_removed: usize,
     /// Changed files that could not be read; retried by the next sync.
     pub files_unreadable: usize,
+    /// Changed files without usable text (scanned, password protected, binary).
+    pub files_no_text: usize,
     pub chunks_embedded: usize,
     /// Chunks whose vector was reused (unchanged text or duplicate in this sync).
     pub chunks_reused: usize,
@@ -176,7 +179,7 @@ impl Reporter {
 /// CPU pool for hashing/chunking: all logical threads, or all but 2 in
 /// low-impact mode (same rule as ONNX Runtime's threads).
 fn cpu_pool(threads: Option<usize>) -> Result<rayon::ThreadPool> {
-    let mut b = rayon::ThreadPoolBuilder::new().thread_name(|i| format!("rag-cpu-{i}"));
+    let mut b = rayon::ThreadPoolBuilder::new().stack_size(16 << 20).thread_name(|i| format!("rag-cpu-{i}"));
     if let Some(n) = threads {
         b = b.num_threads(n);
     }
@@ -430,7 +433,9 @@ async fn sync_inner(
     let chunk_size = cfg.chunk_size.min(spec.max_chunk_chars);
     let overlap = if cfg.chunk_overlap >= chunk_size { chunk_size / 10 } else { cfg.chunk_overlap };
     let boilerplate: std::collections::HashSet<String> = manifest.boilerplate.iter().cloned().collect();
+    let no_text = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (chunks, unreadable): (Vec<Chunk>, Vec<String>) = {
+        let no_text = no_text.clone();
         let cancel = cancel.clone();
         let threads = app.intra_threads();
         let (cb, base) = (rep.cb.clone(), rep.p.clone());
@@ -455,11 +460,15 @@ async fn sync_inner(
                         if cancel.load(Ordering::Relaxed) {
                             return Ok(Vec::new());
                         }
-                        let out = match std::fs::read(path) {
-                            Ok(bytes) => {
-                                Ok(chunk_file(rel, &String::from_utf8_lossy(&bytes), chunk_size, overlap, &boilerplate))
+                        let out = match extract::read_text(rel, path) {
+                            Ok(text) => Ok(chunk_file(rel, &text, chunk_size, overlap, &boilerplate)),
+                            // Not tried again until the file changes.
+                            Err(e @ ReadError::NoText(_)) => {
+                                tracing::warn!("{rel}: {e}");
+                                no_text.fetch_add(1, Ordering::Relaxed);
+                                Ok(Vec::new())
                             }
-                            Err(e) => {
+                            Err(ReadError::Io(e)) => {
                                 tracing::warn!("cannot read {}: {e}", path.display());
                                 Err(rel.clone())
                             }
@@ -492,6 +501,7 @@ async fn sync_inner(
         remaining.remove(p);
     }
     report.files_unreadable = unreadable.len();
+    report.files_no_text = no_text.load(Ordering::Relaxed);
     // Files that produced no chunks are complete already.
     for (p, n) in &remaining {
         if *n == 0 {
@@ -579,7 +589,7 @@ async fn sync_inner(
         }
 
         // --- embed (length-sorted, token-budget batches) --------------------------
-        let max_len = embedder::max_length_for_chunk_size(chunk_size);
+        let max_len = embedder::max_length_for_chunk_size(chunk_size, spec.multilingual);
         // Longest first: out-of-memory shows up immediately, and the token-based
         // ETA is accurate from the start.
         unique.sort_by_key(|&i| std::cmp::Reverse(chunks[i].text.len()));
