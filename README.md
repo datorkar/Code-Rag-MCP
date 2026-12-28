@@ -30,7 +30,7 @@ The app updates itself: when a new version is out you'll see a banner with **Ins
 On first launch a short **setup** walks you through it: it detects your CPU, memory and GPU, offers to download the GPU/NPU providers for your hardware, recommends a model and resource settings that fit (for example a smaller, faster model on laptops with integrated graphics), and connects your coding agents. You can run it again from **Settings → Run setup again**.
 
 1. **+ Add index** → choose what is in the folder (source code, documents or both), pick the root folder and give it a name. The ID (e.g. `my-game`) is what agents use to refer to it.
-2. Pick file types, and optionally the **folders to include** (for example `Source/Runtime`, `Plugins/**/Source`; **Add folder…** picks one inside the root) plus folders to ignore. Presets for Unreal projects, engine headers, Rust/C++, web and Python are included. `.gitignore` is respected automatically. The dialog counts the matching files while you edit, so you can see what will be indexed.
+2. Pick file types, and optionally the **folders to include** (for example `src` or `packages/**/src`; **Add folder…** picks one inside the root) plus folders to ignore. A **preset** fills in all three: *All code* (the default), C/C++, C#, Java/Kotlin, Python, Rust, web, Unreal Engine 5 or documents. **Save current…** keeps your own selection as a button for the next index. `.gitignore` is respected automatically. The dialog counts the matching files while you edit, so you can see what will be indexed.
 3. **Create & index.** The first build of a large codebase takes a while (the progress drawer shows downloads, files, chunks and time left); later updates only process changed files. The PC stays awake during a build, several builds run one after the other, and a stopped build continues where it was with **Index now**.
 4. **Search** (on the card, or Ctrl+F) shows the same results your agents get, so you can check an index yourself.
 5. Ask your agent about your code or documents. It calls `list_indexes` and `search_index` by itself. To make it reliable, click **AGENTS.md** on the index card and paste the paragraph into your project's `AGENTS.md` / `CLAUDE.md`.
@@ -123,7 +123,7 @@ Exports contain the text of your files. Only share them with people allowed to h
 
 ## Tips
 
-- **Unreal Engine source:** index `Engine/Source` with the *Unreal Engine Headers* or *Unreal Project* preset, and ignore the platform and RHI folders you don't use (presets included).
+- **Unreal Engine source:** index `Engine/Source` with the *Unreal Engine 5* preset. Ignore the platforms and RHIs you don't use (e.g. `Android`, `IOS`, `VulkanRHI`), or include only `Source/Runtime`, `Plugins/**/Source` and `Shaders`, and save that as your own preset.
 - **Point the agent at the right place:** `search_index` accepts a path filter (e.g. `Runtime/Engine/**`) and file types (e.g. only `.h` for declarations). The AGENTS.md paragraph tells agents about this.
 - **Changes you just made:** A search uses the index as it is and updates it in the background, so edits from the last few minutes may only show up in the next search. Results from files that changed since they were indexed are marked.
 - **"No matching files found":** the app refuses to wipe an index when its folder suddenly looks empty (unplugged drive, unsynced workspace). Fix the folder, or use **⋯ → Full rebuild** if the files were really removed.

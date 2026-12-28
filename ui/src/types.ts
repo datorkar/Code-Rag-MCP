@@ -48,6 +48,15 @@ export interface ModelSpec {
   multilingual: boolean;
 }
 
+/** A saved choice of file types and folders. */
+export interface FilePreset {
+  name: string;
+  allowed_extensions: string[];
+  include_dirs: string[];
+  ignore_dirs: string[];
+  html_source: boolean;
+}
+
 export interface GlobalSettings {
   /** Default for indexes of source code. */
   active_embed_model: string;
@@ -69,6 +78,8 @@ export interface GlobalSettings {
   default_precision: "standard" | "int8";
   setup_completed: boolean;
   index_count: number;
+  /** The user's own presets; changed with `saveFilePresets` only. */
+  file_presets: FilePreset[];
 }
 
 export interface HardwareSummary {

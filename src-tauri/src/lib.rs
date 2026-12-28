@@ -123,6 +123,9 @@ struct GlobalSettings {
     /// Number of configured indexes (read-only; the setup shows on first launch only).
     #[serde(default)]
     index_count: usize,
+    /// Read-only here; see `save_file_presets`.
+    #[serde(default)]
+    file_presets: Vec<rag_core::FilePreset>,
 }
 
 fn yes() -> bool {
@@ -202,6 +205,7 @@ fn settings_of(c: &AppConfig, engine: &Engine) -> GlobalSettings {
         default_precision: c.default_precision,
         setup_completed: c.setup_completed,
         index_count: c.indexes.len(),
+        file_presets: c.file_presets.clone(),
     }
 }
 
@@ -232,6 +236,12 @@ fn save_settings(state: State<'_, AppState>, settings: GlobalSettings) -> CmdRes
             c.setup_completed = settings.setup_completed;
         })
         .map_err(err)?;
+    Ok(settings_of(&c, &state.engine))
+}
+
+#[tauri::command(async)]
+fn save_file_presets(state: State<'_, AppState>, presets: Vec<rag_core::FilePreset>) -> CmdResult<GlobalSettings> {
+    let c = state.engine.update_settings(|c| c.file_presets = presets).map_err(err)?;
     Ok(settings_of(&c, &state.engine))
 }
 
@@ -1006,6 +1016,7 @@ pub fn run() {
             list_rerankers,
             get_settings,
             save_settings,
+            save_file_presets,
             save_index,
             delete_index,
             start_index,

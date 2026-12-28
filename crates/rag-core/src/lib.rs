@@ -27,7 +27,7 @@ pub mod walker;
 #[cfg(feature = "winml")]
 pub mod winml;
 
-pub use config::{AppConfig, ExecutionProvider, IndexConfig, ModelVariant, Precision, ResourceMode};
+pub use config::{AppConfig, ExecutionProvider, FilePreset, IndexConfig, ModelVariant, Precision, ResourceMode};
 pub use engine::{Engine, IndexInfo, IndexStatus, SaveResult, SearchFilter, SearchOutcome};
 pub use paths::Paths;
 pub use store::SearchHit;

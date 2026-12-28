@@ -51,7 +51,7 @@ export function ExportModal({ ix, onClose }: { ix: IndexInfo; onClose: () => voi
       </p>
       <Field label="Label (shown to whoever imports it)">
         {(id) => (
-          <input id={id} className="input" value={label} placeholder="e.g. Unreal Engine 5.8.0 Runtime" onChange={(e) => setLabel(e.target.value)} />
+          <input id={id} className="input" value={label} placeholder="e.g. MyProject 1.4" onChange={(e) => setLabel(e.target.value)} />
         )}
       </Field>
       {msg && (

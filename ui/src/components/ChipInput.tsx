@@ -8,13 +8,12 @@ interface Props {
   values: string[];
   onChange: (v: string[]) => void;
   placeholder?: string;
-  presets?: Record<string, string[]>;
   normalize?: (s: string) => string;
   /** Split typed text on whitespace too (off for values that may contain spaces). */
   splitOnSpace?: boolean;
 }
 
-export function ChipInput({ id, action, values, onChange, placeholder, presets, normalize = (s) => s, splitOnSpace = true }: Props) {
+export function ChipInput({ id, action, values, onChange, placeholder, normalize = (s) => s, splitOnSpace = true }: Props) {
   const [draft, setDraft] = useState("");
 
   const add = (raw: string) => {
@@ -68,30 +67,10 @@ export function ChipInput({ id, action, values, onChange, placeholder, presets, 
       </div>
       {action}
       </div>
-      {presets && (
-        <div className="mt-1.5 flex flex-wrap gap-1">
-          {Object.entries(presets).map(([name, items]) => (
-            <button
-              key={name}
-              type="button"
-              className="rounded border border-zinc-700 px-1.5 py-0.5 text-[11px] text-zinc-400 hover:border-indigo-500 hover:text-indigo-300"
-              onClick={() =>
-                onChange([...values, ...items.map(normalize).filter((i) => !values.includes(i))])
-              }
-            >
-              + {name}
-            </button>
-          ))}
-          {values.length > 0 && (
-            <button
-              type="button"
-              className="px-1.5 py-0.5 text-[11px] text-zinc-500 hover:text-red-400"
-              onClick={() => onChange([])}
-            >
-              clear
-            </button>
-          )}
-        </div>
+      {values.length > 0 && (
+        <button type="button" className="mt-1 px-1.5 text-[11px] text-zinc-500 hover:text-red-400" onClick={() => onChange([])}>
+          clear
+        </button>
       )}
     </div>
   );

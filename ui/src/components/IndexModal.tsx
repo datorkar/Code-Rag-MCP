@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { api } from "../api";
-import type { GlobalSettings, IndexConfig, IndexPreview, ModelSpec } from "../types";
-import { applyContentType, type ContentType, EXTENSION_PRESETS, fmtBytes, fmtCooldown, IGNORE_PRESETS, INCLUDE_PRESETS, slugify } from "../presets";
+import type { FilePreset, GlobalSettings, IndexConfig, IndexPreview, ModelSpec } from "../types";
+import { applyContentType, type ContentType, fmtBytes, fmtCooldown, hasHtml, slugify } from "../presets";
 import { ChipInput } from "./ChipInput";
 import { Choice, Field, Modal } from "./Modal";
+import { PresetBar } from "./PresetBar";
 
 interface Props {
   initial: IndexConfig;
@@ -13,9 +14,10 @@ interface Props {
   settings: GlobalSettings | null;
   onClose: () => void;
   onSave: (ix: IndexConfig, rebuild: boolean) => Promise<void>;
+  onSavePresets: (presets: FilePreset[]) => Promise<void>;
 }
 
-export function IndexModal({ initial, isNew, models, settings, onClose, onSave }: Props) {
+export function IndexModal({ initial, isNew, models, settings, onClose, onSave, onSavePresets }: Props) {
   const [ix, setIx] = useState<IndexConfig>(initial);
   const [type, setType] = useState<ContentType>("code");
   const [idTouched, setIdTouched] = useState(!isNew);
@@ -129,7 +131,7 @@ export function IndexModal({ initial, isNew, models, settings, onClose, onSave }
               id={id}
               className="input"
               value={ix.name}
-              placeholder="My Unreal Project"
+              placeholder="My project"
               onChange={(e) => {
                 const name = e.target.value;
                 setIx((p) => ({ ...p, name, id: idTouched ? p.id : slugify(name) }));
@@ -144,7 +146,7 @@ export function IndexModal({ initial, isNew, models, settings, onClose, onSave }
               className="input font-mono disabled:opacity-60"
               value={ix.id}
               disabled={!isNew}
-              placeholder="my-game"
+              placeholder="my-project"
               onChange={(e) => {
                 setIdTouched(true);
                 set("id", e.target.value.replace(/[^A-Za-z0-9_-]/g, ""));
@@ -160,7 +162,7 @@ export function IndexModal({ initial, isNew, models, settings, onClose, onSave }
                 id={id}
                 className="input font-mono"
                 value={ix.root_path}
-                placeholder="D:\Projects\MyUnrealGame"
+                placeholder="D:\Projects\MyProject"
                 onChange={(e) => set("root_path", e.target.value)}
               />
               <button type="button" className="btn-ghost shrink-0" onClick={pickFolder}>
@@ -176,7 +178,7 @@ export function IndexModal({ initial, isNew, models, settings, onClose, onSave }
               id={id}
               className="input"
               value={ix.description ?? ""}
-              placeholder={type === "documents" ? "Design documents for project X" : "Gameplay code for project X"}
+              placeholder={type === "documents" ? "Design documents for project X" : "Source code of project X"}
               onChange={(e) => set("description", e.target.value || null)}
             />
           )}
@@ -229,19 +231,20 @@ export function IndexModal({ initial, isNew, models, settings, onClose, onSave }
           )}
         </div>
 
+        <PresetBar ix={ix} type={isNew ? type : "code"} saved={settings?.file_presets ?? []} onApply={setIx} onSaved={onSavePresets} />
+
         <Field label="File extensions" className="col-span-2">
           {(id) => (
             <ChipInput
               id={id}
               values={ix.allowed_extensions}
               onChange={(v) => set("allowed_extensions", v)}
-              placeholder=".cpp .h .pdf .docx"
-              presets={EXTENSION_PRESETS}
+              placeholder=".py .ts .pdf .docx"
               normalize={(s) => (s ? (s.startsWith(".") ? s : `.${s}`).toLowerCase() : s)}
             />
           )}
         </Field>
-        {ix.allowed_extensions.some((e) => [".html", ".htm", ".xhtml"].includes(e)) && (
+        {hasHtml(ix.allowed_extensions) && (
           <label className="col-span-2 flex items-center gap-2 text-sm">
             <input type="checkbox" className="accent-indigo-500" checked={ix.html_source} onChange={(e) => set("html_source", e.target.checked)} />
             HTML files are source code: search their tags and scripts, not only the text of the page
@@ -255,7 +258,7 @@ export function IndexModal({ initial, isNew, models, settings, onClose, onSave }
             <>
               Only these folders are indexed (and everything below them). <code className="font-mono">*</code> matches
               within a folder name, <code className="font-mono">**</code> any number of folders, e.g.{" "}
-              <code className="font-mono">Plugins/**/Source</code>. Ignore directories below still apply.
+              <code className="font-mono">packages/**/src</code>. Ignore directories below still apply.
             </>
           }
         >
@@ -264,8 +267,7 @@ export function IndexModal({ initial, isNew, models, settings, onClose, onSave }
               id={id}
               values={ix.include_dirs ?? []}
               onChange={(v) => set("include_dirs", v)}
-              placeholder="Source/Runtime  Plugins/**/Source"
-              presets={INCLUDE_PRESETS}
+              placeholder="src, packages/**/src"
               splitOnSpace={false}
               normalize={(s) => s.replace(/\\/g, "/").replace(/^\.?\/+|\/+$/g, "")}
               action={
@@ -283,8 +285,7 @@ export function IndexModal({ initial, isNew, models, settings, onClose, onSave }
               id={id}
               values={ix.ignore_dirs}
               onChange={(v) => set("ignore_dirs", v)}
-              placeholder="Binaries Intermediate Saved"
-              presets={IGNORE_PRESETS}
+              placeholder="node_modules build dist"
             />
           )}
         </Field>

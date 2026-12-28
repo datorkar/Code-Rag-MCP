@@ -227,7 +227,7 @@ export default function App() {
           <div className="mx-auto mt-24 max-w-md text-center">
             <h2 className="text-base font-medium text-zinc-200">No indexes yet</h2>
             <p className="mt-1 text-sm text-zinc-500">
-              Add a folder with code or documents (your Unreal project, engine source, design documents, …). It is indexed on
+              Add a folder with code or documents (a project, a library, design documents, an exported wiki, …). It is indexed on
               this PC and made searchable for your agents.
             </p>
             <button
@@ -275,6 +275,7 @@ export default function App() {
           settings={settings}
           onClose={() => setEditing(null)}
           onSave={saveIndex}
+          onSavePresets={async (p) => setSettings(await api.saveFilePresets(p))}
         />
       )}
       {searchIn && <SearchModal indexes={indexes} initialId={searchIn} onClose={() => setSearchIn(null)} />}

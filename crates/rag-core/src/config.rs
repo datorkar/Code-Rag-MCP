@@ -122,6 +122,8 @@ pub struct AppConfig {
     pub default_precision: Precision,
     /// First-run setup finished or skipped.
     pub setup_completed: bool,
+    /// The user's own buttons in the index dialog.
+    pub file_presets: Vec<FilePreset>,
     pub indexes: Vec<IndexConfig>,
 }
 
@@ -152,9 +154,21 @@ impl Default for AppConfig {
             last_update_check: None,
             default_precision: Precision::Standard,
             setup_completed: false,
+            file_presets: Vec::new(),
             indexes: Vec::new(),
         }
     }
+}
+
+/// A saved choice of file types and folders for new indexes.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct FilePreset {
+    pub name: String,
+    pub allowed_extensions: Vec<String>,
+    pub include_dirs: Vec<String>,
+    pub ignore_dirs: Vec<String>,
+    pub html_source: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -486,5 +500,23 @@ mod precision_tests {
             assert_eq!(built.fingerprint(), ix.fingerprint());
             assert_eq!(ix.format("a.html").is_document(), !html_source);
         }
+    }
+
+    #[test]
+    fn file_presets_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = crate::Engine::with_paths(Paths::at(dir.path()).unwrap());
+        assert!(engine.config().unwrap().file_presets.is_empty());
+        let preset = FilePreset {
+            name: "Engine runtime".into(),
+            allowed_extensions: vec![".h".into()],
+            include_dirs: vec!["Source/Runtime".into()],
+            ..Default::default()
+        };
+        engine.update_settings(|c| c.file_presets = vec![preset.clone()]).unwrap();
+        engine.update_settings(|c| c.snippet_max_lines = 7).unwrap();
+        assert_eq!(engine.config().unwrap().file_presets, [preset]);
+        // Settings written before there were presets.
+        assert!(serde_json::from_str::<AppConfig>("{}").unwrap().file_presets.is_empty());
     }
 }

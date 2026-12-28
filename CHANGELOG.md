@@ -12,6 +12,7 @@ What changed for users in each version. The section of a version becomes its Git
 - **Documents:** PDF, Word, PowerPoint, Excel and HTML files can be indexed and searched. Results name the page, slide, sheet or heading.
 - **Any language:** two multilingual models, *bge-m3* and *multilingual-e5-small*. You can ask in one language and find text in another. Documents have their own default model in the setup and in **Settings**.
 - **Add index** asks what is in the folder (source code, documents or both) and picks file types, ignored folders and model to match.
+- **Your own presets:** *Save current…* in the index dialog keeps the file types, included and ignored folders as a button for the next index.
 - Markdown is split at its headings, and results show the headings above the text.
 - After a build the app says how many files had no usable text (scanned, password protected or binary) or were only partly readable.
 - PDF and Office files are read in a separate process with limited memory and time, so a damaged or malicious file can't crash the app or your agent's search.
@@ -19,6 +20,7 @@ What changed for users in each version. The section of a version becomes its Git
 
 ### Changed
 - **Faster start:** the model downloads and loads while your files are scanned and split, not after. The app's search window loads it as soon as you open it.
+- One row of presets sets file types and folders together: all code (the new default), C/C++, C#, Java/Kotlin, Python, Rust, web, Unreal Engine 5 and documents. They replace the separate Unreal presets.
 - The search tool for agents is called `all-index` (`allindexmcp.exe`, was `rag-mcp.exe`), the data folder `%APPDATA%\all-index` and the environment variables start with `ALL_INDEX_`. Copy the AGENTS.md text into your projects again.
 
 ### Fixed

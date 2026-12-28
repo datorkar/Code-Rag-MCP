@@ -1,31 +1,68 @@
-import type { GlobalSettings, IndexConfig, ModelSpec } from "./types";
+import type { FilePreset, GlobalSettings, IndexConfig, ModelSpec } from "./types";
 
 const DOCUMENT_EXTENSIONS = [".md", ".txt", ".pdf", ".docx", ".pptx", ".xlsx", ".html", ".htm"];
 
-export const EXTENSION_PRESETS: Record<string, string[]> = {
-  Documents: DOCUMENT_EXTENSIONS,
-  "Unreal Project": [".cpp", ".h", ".cs", ".usf", ".ush", ".ini"],
-  "Unreal Engine Headers": [".h", ".hpp", ".inl"],
-  "Rust / C++": [".rs", ".cpp", ".cc", ".h", ".hpp", ".toml"],
-  "Web / TS": [".ts", ".tsx", ".js", ".jsx", ".css", ".json"],
-  Python: [".py", ".pyi"],
-};
+const CPP = [".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inl"];
+const WEB = [".js", ".jsx", ".mjs", ".ts", ".tsx", ".vue", ".svelte", ".html", ".css", ".scss"];
 
-/** Include folders, relative to the index root. */
-export const INCLUDE_PRESETS: Record<string, string[]> = {
-  "UE Engine (root = Engine)": ["Source/Runtime", "Source/Editor", "Source/Developer", "Plugins/**/Source", "Shaders"],
-  "UE Engine runtime only": ["Source/Runtime", "Plugins/Runtime/**/Source", "Shaders"],
-  "UE Project": ["Source", "Plugins/**/Source", "Config"],
-  "Project plugins": ["Plugins/**/Source"],
-};
+/** Built-in choices of file types and folders. The first one is the default for source code. */
+export const FILE_PRESETS: FilePreset[] = [
+  {
+    name: "All code",
+    allowed_extensions: [
+      ...CPP,
+      ...WEB,
+      ...[".cs", ".java", ".kt", ".swift", ".go", ".rs", ".py", ".rb", ".php", ".lua", ".sql"],
+      ...[".sh", ".ps1", ".hlsl", ".glsl", ".toml", ".yaml", ".yml"],
+    ],
+    // Only names that are hardly ever used for a project's own source.
+    ignore_dirs: ["node_modules", "dist", "build", "obj", "vendor", "third_party", "ThirdParty", "venv", "__pycache__"],
+  },
+  { name: "C / C++", allowed_extensions: CPP, ignore_dirs: ["build", "out", "third_party", "ThirdParty", "external"] },
+  { name: "C# / .NET", allowed_extensions: [".cs", ".csproj", ".razor", ".xaml"], ignore_dirs: ["bin", "obj", "packages"] },
+  { name: "Java / Kotlin", allowed_extensions: [".java", ".kt", ".kts", ".gradle"], ignore_dirs: ["build", "out", "target"] },
+  { name: "Python", allowed_extensions: [".py", ".pyi", ".toml"], ignore_dirs: ["venv", "env", "__pycache__", "build", "dist", "site-packages"] },
+  { name: "Rust", allowed_extensions: [".rs", ".toml"], ignore_dirs: ["target"] },
+  { name: "Web", allowed_extensions: WEB, ignore_dirs: ["node_modules", "dist", "build", "out", "coverage"] },
+  {
+    name: "Unreal Engine 5",
+    allowed_extensions: [".cpp", ".h", ".hpp", ".inl", ".cs", ".usf", ".ush", ".ini"],
+    ignore_dirs: ["Binaries", "Build", "DerivedDataCache", "Intermediate", "Saved", "Content", "ThirdParty"],
+  },
+  { name: "Documents", allowed_extensions: DOCUMENT_EXTENSIONS, ignore_dirs: [], html_source: false },
+].map((p) => ({ include_dirs: [], html_source: true, ...p }));
 
-export const IGNORE_PRESETS: Record<string, string[]> = {
-  "UE5 Build Output": ["Binaries", "Build", "DerivedDataCache", "Intermediate", "Saved"],
-  "UE5 Content / 3rd party": ["Content", "ThirdParty"],
-  "UE5 Platforms": ["Android", "IOS", "Mac", "Unix", "Linux", "Apple", "TVOS", "VisionOS"],
-  "UE5 RHI Backends": ["VulkanRHI", "OpenGLDrv", "D3D11RHI", "D3D12RHI", "MetalRHI"],
-  "JS / Rust": ["node_modules", "dist", "target", ".next", "build"],
-};
+const [ALL_CODE] = FILE_PRESETS;
+
+/** With code and documents in one folder, the code presets keep the documents. */
+export function forContent(p: FilePreset, type: ContentType): FilePreset {
+  if (type !== "both") return p;
+  return { ...p, allowed_extensions: [...new Set([...p.allowed_extensions, ...DOCUMENT_EXTENSIONS])], html_source: false };
+}
+
+export const hasHtml = (extensions: string[]) => extensions.some((e) => [".html", ".htm", ".xhtml"].includes(e));
+
+export function applyPreset(ix: IndexConfig, p: FilePreset): IndexConfig {
+  return {
+    ...ix,
+    allowed_extensions: p.allowed_extensions,
+    include_dirs: p.include_dirs,
+    ignore_dirs: p.ignore_dirs,
+    // Changing this rebuilds the index, so only where it matters.
+    html_source: hasHtml(p.allowed_extensions) ? p.html_source : ix.html_source,
+  };
+}
+
+/** Whether the index has exactly this selection. */
+export function isActive(p: FilePreset, ix: IndexConfig): boolean {
+  const key = (v: string[]) => [...new Set(v.map((s) => s.toLowerCase()))].sort().join("\n");
+  return (
+    key(p.allowed_extensions) === key(ix.allowed_extensions) &&
+    key(p.include_dirs) === key(ix.include_dirs ?? []) &&
+    key(p.ignore_dirs) === key(ix.ignore_dirs) &&
+    (!hasHtml(p.allowed_extensions) || p.html_source === ix.html_source)
+  );
+}
 
 export const DEFAULT_INDEX = {
   id: "",
@@ -33,9 +70,9 @@ export const DEFAULT_INDEX = {
   description: null,
   root_path: "",
   embed_model: "jinaai/jina-embeddings-v2-base-code",
-  allowed_extensions: EXTENSION_PRESETS["Unreal Project"],
+  allowed_extensions: ALL_CODE.allowed_extensions,
   include_dirs: [] as string[],
-  ignore_dirs: [...IGNORE_PRESETS["UE5 Build Output"], ...IGNORE_PRESETS["UE5 Content / 3rd party"]],
+  ignore_dirs: ALL_CODE.ignore_dirs,
   chunk_size: 2000,
   chunk_overlap: 200,
   max_file_bytes: 2 * 1024 * 1024,
@@ -62,16 +99,15 @@ export function applyContentType(
       : (settings?.document_embed_model ?? "BAAI/bge-m3");
   const max = models.find((m) => m.id === embed_model)?.max_chunk_chars ?? Infinity;
   const chunk_size = Math.min(DEFAULT_INDEX.chunk_size, max);
-  const code = DEFAULT_INDEX.allowed_extensions;
+  const files = type === "documents" ? FILE_PRESETS.find((p) => p.name === "Documents")! : forContent(ALL_CODE, type);
   return {
     ...ix,
     embed_model,
     chunk_size,
     chunk_overlap: Math.min(DEFAULT_INDEX.chunk_overlap, Math.floor(chunk_size / 10)),
-    allowed_extensions:
-      type === "code" ? code : type === "documents" ? DOCUMENT_EXTENSIONS : [...code, ...DOCUMENT_EXTENSIONS],
-    html_source: type === "code",
-    ignore_dirs: type === "documents" ? [] : DEFAULT_INDEX.ignore_dirs,
+    allowed_extensions: files.allowed_extensions,
+    html_source: files.html_source,
+    ignore_dirs: files.ignore_dirs,
   };
 }
 

@@ -5,6 +5,7 @@ import type {
   ExportReport,
   ImportReport,
   GpuStatus,
+  FilePreset,
   GlobalSettings,
   HardwareSummary,
   UpdateInfo,
@@ -22,6 +23,7 @@ export const api = {
   listRerankers: () => invoke<string[]>("list_rerankers"),
   getSettings: () => invoke<GlobalSettings>("get_settings"),
   saveSettings: (settings: GlobalSettings) => invoke<GlobalSettings>("save_settings", { settings }),
+  saveFilePresets: (presets: FilePreset[]) => invoke<GlobalSettings>("save_file_presets", { presets }),
   saveIndex: (index: IndexConfig, originalId: string | null) =>
     invoke<SaveResult>("save_index", { index, originalId }),
   deleteIndex: (indexId: string) => invoke<void>("delete_index", { indexId }),
