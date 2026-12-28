@@ -578,6 +578,58 @@ async fn cancelled_rebuild_is_incomplete_until_resumed() {
     assert!(out.notes.is_empty(), "{:?}", out.notes);
 }
 
+/// The model loads while files are scanned and chunked: a slow scan leaves
+/// nothing to wait for. Also for the search window's preload.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn model_loads_during_the_scan() {
+    let (_d, _s, engine) = fixture("a", 20);
+    engine.preload("a").await.unwrap(); // not built: nothing to load
+    engine.sync("a", SyncOptions::default()).await.unwrap(); // downloads the model
+    let phases = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = phases.clone();
+    let progress: rag_core::ProgressFn = Arc::new(move |p| {
+        if p.phase == rag_core::Phase::Scanning {
+            // Stands in for a large folder.
+            std::thread::sleep(std::time::Duration::from_secs(15));
+        }
+        seen.lock().unwrap().push(p.phase);
+    });
+    rag_core::embedder::clear_caches();
+    let r = engine
+        .sync("a", SyncOptions { force_full: true, progress: Some(progress), ..Default::default() })
+        .await
+        .unwrap();
+    let phases = phases.lock().unwrap();
+    assert!(r.chunks_embedded > 0 && phases.contains(&rag_core::Phase::Embedding));
+    assert!(!phases.contains(&rag_core::Phase::LoadingModel), "waited for the model: {phases:?}");
+    assert_eq!(r.timings.load_model, 0.0);
+    engine.preload("a").await.unwrap();
+}
+
+/// An interrupted download (weights still missing) does not count as downloaded.
+#[test]
+fn partly_downloaded_model_is_not_ready() {
+    use rag_core::embedder::is_downloaded;
+    if std::env::var_os("HF_HOME").is_some() {
+        return; // the cache is elsewhere
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("models--BAAI--bge-m3");
+    let snap = repo.join("snapshots/x");
+    std::fs::create_dir_all(snap.join("onnx")).unwrap();
+    std::fs::create_dir_all(repo.join("refs")).unwrap();
+    std::fs::write(repo.join("refs/main"), "x").unwrap();
+    for f in ["onnx/model.onnx", "tokenizer.json", "config.json", "special_tokens_map.json", "tokenizer_config.json"] {
+        std::fs::write(snap.join(f), "x").unwrap();
+    }
+    assert!(!is_downloaded("BAAI/bge-m3", ModelVariant::Fp32, dir.path()));
+    for e in ["onnx/model.onnx_data", "onnx/Constant_7_attr__value"] {
+        std::fs::write(snap.join(e), "x").unwrap();
+    }
+    assert!(is_downloaded("BAAI/bge-m3", ModelVariant::Fp32, dir.path()));
+}
+
 /// "Save only" after a model change: searches use the model of the stored vectors.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]

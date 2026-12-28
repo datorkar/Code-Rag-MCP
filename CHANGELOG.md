@@ -16,6 +16,7 @@ What changed for users in each version. The section of a version becomes its Git
 - After a build the app says how many files had no usable text (scanned, password protected or binary).
 
 ### Changed
+- **Faster start:** the model downloads and loads while your files are scanned and split, not after. The app's search window loads it as soon as you open it.
 - The search tool for agents is called `all-index` (`allindexmcp.exe`, was `rag-mcp.exe`), the data folder `%APPDATA%\all-index` and the environment variables start with `ALL_INDEX_`. Copy the AGENTS.md text into your projects again.
 
 ### Fixed

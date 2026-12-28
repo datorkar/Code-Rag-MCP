@@ -282,6 +282,35 @@ impl Engine {
         }
     }
 
+    /// The model session that embeds queries for `ix`, loaded if needed.
+    async fn query_embedder(&self, app: &AppConfig, ix: &IndexConfig) -> Result<embedder::SharedEmbedder> {
+        let (model, ep, dir) = (ix.embed_model.clone(), app.execution_provider, self.paths.models_dir());
+        let (chunk_size, multilingual) = embedder::model_spec(&ix.embed_model)
+            .map(|m| (ix.chunk_size.min(m.max_chunk_chars), m.multilingual))
+            .unwrap_or((ix.chunk_size, false));
+        let max_len = embedder::max_length_for_chunk_size(chunk_size, multilingual);
+        let variant = ix.model_variant(app);
+        let threads = app.intra_threads();
+        tokio::task::spawn_blocking(move || embedder::cached(&model, ep, &dir, max_len, variant, threads)).await?
+    }
+
+    /// Load the model a search of this index will use, so the first search does
+    /// not wait for it. Never downloads; does nothing if the index isn't built.
+    pub async fn preload(&self, id: &str) -> Result<()> {
+        let app = self.config()?;
+        let Some(mut ix) = app.index(id).cloned().filter(|i| i.last_indexed_at.is_some()) else { return Ok(()) };
+        crate::runtime::ready().await;
+        let state = Manifest::load_state(&self.paths, id);
+        if !state.fingerprint.is_empty() && state.fingerprint != ix.fingerprint() {
+            let Some(built) = ix.as_built(&state.fingerprint) else { return Ok(()) };
+            ix = built;
+        }
+        if embedder::is_downloaded(&ix.embed_model, ix.model_variant(&app), &self.paths.models_dir()) {
+            self.query_embedder(&app, &ix).await?;
+        }
+        Ok(())
+    }
+
     /// Hybrid search. With `allow_auto_sync`, a search on an index that has
     /// `auto_update_on_search` and is past its cooldown starts an incremental
     /// sync in the background; the results come from the index as it is now.
@@ -366,16 +395,7 @@ impl Engine {
                     .into(),
             );
         }
-        let emb = {
-            let (model, ep, dir) = (ix.embed_model.clone(), app.execution_provider, self.paths.models_dir());
-            let (chunk_size, multilingual) = embedder::model_spec(&ix.embed_model)
-                .map(|m| (ix.chunk_size.min(m.max_chunk_chars), m.multilingual))
-                .unwrap_or((ix.chunk_size, false));
-            let max_len = embedder::max_length_for_chunk_size(chunk_size, multilingual);
-            let variant = ix.model_variant(&app);
-            let threads = app.intra_threads();
-            tokio::task::spawn_blocking(move || embedder::cached(&model, ep, &dir, max_len, variant, threads)).await??
-        };
+        let emb = self.query_embedder(&app, &ix).await?;
         let q = query.to_string();
         let vector = tokio::task::spawn_blocking(move || emb.lock().unwrap().embed_query(&q)).await??;
         let limit = limit.clamp(1, 50);

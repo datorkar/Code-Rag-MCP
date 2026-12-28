@@ -433,7 +433,20 @@ pub async fn ensure_model(
     ensure_files(cache_dir, &repo, variant.onnx_file(), files, cancel, on_progress).await
 }
 
-/// Same for the reranker, so the first search does not have to wait for it.
+/// Whether [`Embedder::load_with`] can load this model without a download.
+pub fn is_downloaded(model_name: &str, variant: ModelVariant, cache_dir: &Path) -> bool {
+    let Ok(model) = resolve_model(model_name) else { return false };
+    let Ok(info) = TextEmbedding::get_model_info(&model) else { return false };
+    let repo = download::cache(cache_dir).model(info.model_code.clone());
+    // Some models keep their weights in a second file.
+    let files = match variant.onnx_file() {
+        Some(f) => vec![f.to_string()],
+        None => with_extra(&info.model_file, &info.additional_files),
+    };
+    repo.get("tokenizer.json").is_some() && files.iter().all(|f| repo.get(f).is_some())
+}
+
+/// [`ensure_model`] for the reranker, so the first search does not have to wait for it.
 pub async fn ensure_reranker(
     name: &str,
     fp16: bool,

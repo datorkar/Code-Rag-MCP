@@ -390,6 +390,12 @@ async fn fetch_reranker(engine: &Engine, index_id: &str, cancel: &AtomicBool, pr
     }
 }
 
+/// Load an index's model as soon as the search window shows it.
+#[tauri::command]
+async fn preload_index(state: State<'_, AppState>, index_id: String) -> CmdResult<()> {
+    state.engine.preload(&index_id).await.map_err(err)
+}
+
 /// Test search from the app: the same results agents get.
 #[tauri::command]
 async fn search_index(
@@ -998,6 +1004,7 @@ pub fn run() {
             start_index,
             cancel_index,
             search_index,
+            preload_index,
             preview_index,
             cancel_preview,
             connect_info,

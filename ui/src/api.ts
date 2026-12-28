@@ -28,6 +28,8 @@ export const api = {
   startIndex: (indexId: string, forceFull: boolean) =>
     invoke<void>("start_index", { indexId, forceFull }),
   cancelIndex: (indexId: string) => invoke<boolean>("cancel_index", { indexId }),
+  /** Loads the index's model ahead of the first search. */
+  preloadIndex: (indexId: string) => invoke<void>("preload_index", { indexId }),
   searchIndex: (indexId: string, query: string, limit: number, pathFilter: string | null, extensions: string[]) =>
     invoke<SearchOutcome>("search_index", { indexId, query, limit, pathFilter, extensions }),
   /** Null when a newer request replaced this one. */

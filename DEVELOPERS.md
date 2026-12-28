@@ -132,7 +132,7 @@ Environment variables: `ALL_INDEX_HOME` (data dir), `ALL_INDEX_WINML_DIR` (Windo
 
 **Precision:** *Standard* loads `onnx/model_fp16.onnx` on GPU (identical results) and FP32 on CPU; *INT8* loads `onnx/model_quantized.onnx` and is a separate fingerprint. Missing variants fall back to FP32.
 
-**Resource modes:** *Low* = below-normal priority, logical threads − 2, one worker, CPU-sized batches; *Max* = normal priority, all threads, 2 GPU workers; *Auto* = Low on integrated-GPU/CPU machines, below-normal priority otherwise. After a sync the worker sessions are freed; the app unloads all models when no job runs, and `allindexmcp` unloads them after 15 minutes without searches.
+**Resource modes:** *Low* = below-normal priority, logical threads − 2, one worker, CPU-sized batches; *Max* = normal priority, all threads, 2 GPU workers; *Auto* = Low on integrated-GPU/CPU machines, below-normal priority otherwise. The model is downloaded and loaded in the background (`ModelLoad` in `sync.rs`) from the start of a full build, or once an update finds changed files. After a sync the worker sessions are freed; the app unloads all models when no job runs, and `allindexmcp` unloads them after 15 minutes without searches.
 
 ## How search works
 

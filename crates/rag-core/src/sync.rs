@@ -11,7 +11,7 @@ use chrono::Utc;
 use serde::Serialize;
 
 use crate::chunker::{chunk_file, Chunk};
-use crate::config::AppConfig;
+use crate::config::{AppConfig, IndexConfig};
 use crate::embedder;
 use crate::extract::{self, ReadError};
 use crate::lock::FileLock;
@@ -96,6 +96,7 @@ pub struct PhaseTimings {
     pub scan: f64,
     pub delete: f64,
     pub chunk: f64,
+    /// Waited for the model; it loads while files are scanned and chunked.
     pub load_model: f64,
     pub embed: f64,
     pub write: f64,
@@ -242,6 +243,83 @@ pub async fn sync_index(paths: &Paths, index_id: &str, opts: SyncOptions) -> Res
     result
 }
 
+/// The embedding model, downloaded and loaded in the background while files are
+/// scanned and chunked. Dropping it stops the work at the next step.
+struct ModelLoad {
+    task: tokio::task::JoinHandle<Result<Vec<embedder::SharedEmbedder>>>,
+    stage: tokio::sync::watch::Receiver<LoadStage>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum LoadStage {
+    Downloading(u64, u64),
+    Loading,
+}
+
+impl ModelLoad {
+    fn start(paths: &Paths, cfg: &IndexConfig, app: &AppConfig, max_len: usize, workers: usize, cancel: Arc<AtomicBool>) -> Self {
+        let (tx, stage) = tokio::sync::watch::channel(LoadStage::Loading);
+        let (model, variant, dir) = (cfg.embed_model.clone(), cfg.model_variant(app), paths.models_dir());
+        let (ep, threads) = (app.execution_provider, app.intra_threads());
+        let task = tokio::spawn(async move {
+            embedder::ensure_model(&model, variant, &dir, &cancel, &mut |_, done, total| {
+                tx.send_replace(LoadStage::Downloading(done, total));
+            })
+            .await?;
+            tx.send_replace(LoadStage::Loading);
+            let t = Instant::now();
+            let mut sessions = Vec::with_capacity(workers);
+            for w in 0..workers {
+                check(&cancel)?;
+                let (model, dir) = (model.clone(), dir.clone());
+                sessions.push(
+                    tokio::task::spawn_blocking(move || embedder::cached_worker(&model, ep, &dir, max_len, variant, threads, w))
+                        .await??,
+                );
+            }
+            tracing::info!("{model} ready in {:.1}s ({workers} session(s))", t.elapsed().as_secs_f64());
+            Ok(sessions)
+        });
+        Self { task, stage }
+    }
+
+    /// Wait for the sessions, reporting what is still being done. Also returns
+    /// the seconds spent waiting for the load (not the download).
+    async fn wait(mut self, rep: &mut Reporter, name: &str) -> Result<(Vec<embedder::SharedEmbedder>, f64)> {
+        let mut loading: Option<Instant> = None;
+        while !self.task.is_finished() {
+            let stage = *self.stage.borrow_and_update();
+            match stage {
+                LoadStage::Downloading(done, total) => {
+                    (rep.p.download_done, rep.p.download_total) = (done, total);
+                    if rep.p.phase == Phase::DownloadingModel {
+                        rep.emit(false);
+                    } else {
+                        rep.phase(Phase::DownloadingModel, format!("downloading {name}"));
+                    }
+                }
+                LoadStage::Loading if loading.is_none() => {
+                    loading = Some(Instant::now());
+                    rep.phase(Phase::LoadingModel, format!("loading {name}"));
+                }
+                LoadStage::Loading => {}
+            }
+            // The sender is gone once the task ends: only the result is left.
+            if self.stage.changed().await.is_err() {
+                break;
+            }
+        }
+        let sessions = (&mut self.task).await??;
+        Ok((sessions, loading.map_or(0.0, |t| t.elapsed().as_secs_f64())))
+    }
+}
+
+impl Drop for ModelLoad {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 async fn sync_inner(
     paths: &Paths,
     index_id: &str,
@@ -277,6 +355,23 @@ async fn sync_inner(
         // has shown that the source is there.
         manifest = Manifest { fingerprint: cfg.fingerprint(), building: true, ..Default::default() };
     }
+
+    // --- model (in the background) -----------------------------------------
+    // Never produce chunks longer than the model can read (covers configs
+    // saved before this check or edited by hand).
+    let chunk_size = cfg.chunk_size.min(spec.max_chunk_chars);
+    let max_len = embedder::max_length_for_chunk_size(chunk_size, spec.multilingual);
+    let gpu = !matches!(app.execution_provider, crate::ExecutionProvider::Cpu) && crate::runtime::gpu_available();
+    let low = app.low_impact();
+    let n_workers = match app.embed_workers {
+        0 if gpu && !low => crate::batching::GPU_WORKERS,
+        0 => 1,
+        n => n.min(8),
+    };
+    let load_model = || ModelLoad::start(paths, &cfg, &app, max_len, n_workers, cancel.clone());
+    // A full build needs the model for sure (if the folder is there);
+    // otherwise only once changed files are found.
+    let mut model = (full && std::path::Path::new(&cfg.root_path).is_dir()).then(load_model);
 
     // --- walk + hash -------------------------------------------------------
     let mut timings = PhaseTimings::default();
@@ -399,6 +494,10 @@ async fn sync_inner(
         return finish(paths, index_id, &store, manifest, report, rep).await;
     }
 
+    if model.is_none() && !changed.is_empty() {
+        model = Some(load_model());
+    }
+
     // --- delete stale chunks ----------------------------------------------
     // `added` is included too: a cancelled previous run may have left partial
     // chunks for files that never made it into the manifest.
@@ -428,9 +527,6 @@ async fn sync_inner(
         .iter()
         .filter_map(|p| abs.get(p.as_str()).map(|a| (p.clone(), a.to_path_buf())))
         .collect();
-    // Never produce chunks longer than the model can read (covers configs
-    // saved before this check or edited by hand).
-    let chunk_size = cfg.chunk_size.min(spec.max_chunk_chars);
     let overlap = if cfg.chunk_overlap >= chunk_size { chunk_size / 10 } else { cfg.chunk_overlap };
     let boilerplate: std::collections::HashSet<String> = manifest.boilerplate.iter().cloned().collect();
     let no_text = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -589,7 +685,6 @@ async fn sync_inner(
         }
 
         // --- embed (length-sorted, token-budget batches) --------------------------
-        let max_len = embedder::max_length_for_chunk_size(chunk_size, spec.multilingual);
         // Longest first: out-of-memory shows up immediately, and the token-based
         // ETA is accurate from the start.
         unique.sort_by_key(|&i| std::cmp::Reverse(chunks[i].text.len()));
@@ -600,35 +695,9 @@ async fn sync_inner(
 
         let mut cancelled = false;
         if !unique.is_empty() {
-            embedder::ensure_model(&cfg.embed_model, cfg.model_variant(&app), &paths.models_dir(), &cancel, &mut |_, done, total| {
-                (rep.p.download_done, rep.p.download_total) = (done, total);
-                if rep.p.phase == Phase::DownloadingModel {
-                    rep.emit(false);
-                } else {
-                    rep.phase(Phase::DownloadingModel, format!("downloading {}", spec.id));
-                }
-            })
-            .await?;
-            let t_model = Instant::now();
-            rep.phase(Phase::LoadingModel, format!("loading {}", spec.id));
-            let gpu = !matches!(app.execution_provider, crate::ExecutionProvider::Cpu) && crate::runtime::gpu_available();
-            let low = app.low_impact();
-            let threads = app.intra_threads();
-            let n_workers = match app.embed_workers {
-                0 if gpu && !low => crate::batching::GPU_WORKERS,
-                0 => 1,
-                n => n.min(8),
-            };
-            let mut workers = Vec::with_capacity(n_workers);
-            for w in 0..n_workers {
-                let (model, ep, dir) = (cfg.embed_model.clone(), app.execution_provider, paths.models_dir());
-                let variant = cfg.model_variant(&app);
-                workers.push(
-                    tokio::task::spawn_blocking(move || embedder::cached_worker(&model, ep, &dir, max_len, variant, threads, w))
-                        .await??,
-                );
-            }
-            report.timings.load_model = t_model.elapsed().as_secs_f64();
+            let load = model.take().unwrap_or_else(load_model);
+            let (workers, waited) = load.wait(rep, &spec.id).await?;
+            report.timings.load_model = waited;
 
             // The budget is the total across workers: each in-flight batch gets its share.
             let total_budget = match app.embed_token_budget {

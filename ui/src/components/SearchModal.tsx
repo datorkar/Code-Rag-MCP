@@ -16,6 +16,11 @@ export function SearchModal({ indexes, initialId, onClose }: { indexes: IndexInf
   const [error, setError] = useState<string | null>(null);
   const run = useRef(0);
 
+  // Load the model while the query is typed. Errors show up in the search itself.
+  useEffect(() => {
+    api.preloadIndex(id).catch(() => {});
+  }, [id]);
+
   // The first search loads the model; say so if it takes a moment.
   useEffect(() => {
     if (!busy) return setSlow(false);
