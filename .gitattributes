@@ -1,0 +1,5 @@
+# Converting line endings breaks these.
+*.pdf binary
+*.docx binary
+*.pptx binary
+*.xlsx binary
