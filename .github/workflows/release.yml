@@ -101,9 +101,9 @@ jobs:
           Copy-Item $msi.FullName "dist/AllIndex_${ver}_x64.msi"
           # Stand-alone MCP server (for use without the app).
           New-Item -ItemType Directory -Force dist-mcp | Out-Null
-          Copy-Item target/release/rag-mcp.exe dist-mcp/
+          Copy-Item target/release/allindexmcp.exe dist-mcp/
           Copy-Item src-tauri/binaries/winml/*.dll dist-mcp/
-          Compress-Archive -Path dist-mcp/* -DestinationPath "dist/rag-mcp-$($env:TAG)-windows-x64.zip"
+          Compress-Archive -Path dist-mcp/* -DestinationPath "dist/allindexmcp-$($env:TAG)-windows-x64.zip"
           Get-ChildItem dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

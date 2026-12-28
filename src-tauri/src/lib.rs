@@ -604,7 +604,7 @@ fn cancel_index(state: State<'_, AppState>, index_id: String) -> bool {
 }
 
 fn mcp_exe_path() -> PathBuf {
-    let name = if cfg!(windows) { "rag-mcp.exe" } else { "rag-mcp" };
+    let name = if cfg!(windows) { "allindexmcp.exe" } else { "allindexmcp" };
     let dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
@@ -828,11 +828,11 @@ async fn install_update(app: AppHandle, state: State<'_, AppState>) -> CmdResult
     app.restart();
 }
 
-/// Files the installer replaces that a running `rag-mcp` (kept open by a
+/// Files the installer replaces that a running `allindexmcp` (kept open by a
 /// coding agent) holds locked. Windows allows renaming in-use files, so they are moved
 /// aside right before the installer starts; the old process keeps running from
 /// the renamed file and the next start uses the new one.
-const LOCKED_FILES: &[&str] = &["rag-mcp.exe", "onnxruntime.dll", "DirectML.dll", "Microsoft.Windows.AI.MachineLearning.dll"];
+const LOCKED_FILES: &[&str] = &["allindexmcp.exe", "onnxruntime.dll", "DirectML.dll", "Microsoft.Windows.AI.MachineLearning.dll"];
 
 fn exe_dir() -> Option<PathBuf> {
     std::env::current_exe().ok()?.parent().map(|d| d.to_path_buf())
@@ -845,7 +845,7 @@ fn move_locked_files_aside() {
         if !src.exists() {
             continue;
         }
-        // An older `.old` may still be in use by an older rag-mcp: pick a free name.
+        // An older `.old` may still be in use by an older allindexmcp: pick a free name.
         let dst = (0..10)
             .map(|i| dir.join(if i == 0 { format!("{name}.old") } else { format!("{name}.old{i}") }))
             .find(|p| !p.exists() || std::fs::remove_file(p).is_ok());

@@ -272,7 +272,7 @@ impl AgentEnv {
     pub fn connect(&self, id: &str, exe: &Path) -> Result<String> {
         let a = agent(id)?;
         if !exe.is_file() {
-            bail!("rag-mcp executable not found at {}", exe.display());
+            bail!("allindexmcp executable not found at {}", exe.display());
         }
         if a.format == Format::ClaudeCli {
             let exe = exe.to_str().context("the app's folder has an unsupported name")?;
@@ -504,7 +504,7 @@ mod tests {
     fn env() -> (tempfile::TempDir, AgentEnv, PathBuf) {
         let d = tempfile::tempdir().unwrap();
         let home = d.path().to_path_buf();
-        let exe = home.join("rag-mcp");
+        let exe = home.join("allindexmcp");
         std::fs::write(&exe, "").unwrap();
         let e = AgentEnv { config: home.join("Roaming"), local: home.join("Local"), home, ..Default::default() };
         (d, e, exe)
@@ -528,7 +528,7 @@ mod tests {
             for f in env.files(a) {
                 assert_eq!(std::fs::read_to_string(f).unwrap(), manual(a, &exe), "{}", a.id);
             }
-            assert_eq!(env.info(a, Path::new("/moved/rag-mcp")).status, AgentStatus::Outdated);
+            assert_eq!(env.info(a, Path::new("/moved/allindexmcp")).status, AgentStatus::Outdated);
             env.connect(a.id, &exe).unwrap();
             env.disconnect(a.id).unwrap();
             assert_eq!(status(), AgentStatus::NotConnected, "{}", a.id);
@@ -597,7 +597,7 @@ mod tests {
 
     #[test]
     fn opencode_follows_the_layout_in_use() {
-        let exe = Path::new("/x/rag-mcp");
+        let exe = Path::new("/x/allindexmcp");
         for (text, keys) in [
             ("", "/mcp"),
             (r#"{"mcp":{"a":{"type":"local","command":["a"]}}}"#, "/mcp"),
@@ -607,7 +607,7 @@ mod tests {
             let new = with_entry(Format::OpenCode, text, exe).unwrap();
             let v: Value = serde_json::from_str(&new).unwrap();
             assert!(v.pointer(&format!("{keys}/{NAME}")).is_some(), "{new}");
-            assert_eq!(registered(Format::OpenCode, &new).unwrap().as_deref(), Some("/x/rag-mcp"));
+            assert_eq!(registered(Format::OpenCode, &new).unwrap().as_deref(), Some("/x/allindexmcp"));
             assert_eq!(registered(Format::OpenCode, &without_entry(Format::OpenCode, &new).unwrap()).unwrap(), None);
         }
     }

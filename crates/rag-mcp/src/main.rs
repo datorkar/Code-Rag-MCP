@@ -1,4 +1,4 @@
-//! `rag-mcp`: MCP server over stdio exposing the user's local indexes of code and documents.
+//! `allindexmcp`: MCP server over stdio exposing the user's local indexes of code and documents.
 //!
 //! stdout carries JSON-RPC only — all logging goes to stderr.
 
@@ -267,7 +267,7 @@ async fn main() -> anyhow::Result<()> {
             }
         }
     });
-    tracing::info!("rag-mcp starting; data dir {}", engine.paths.root().display());
+    tracing::info!("allindexmcp starting; data dir {}", engine.paths.root().display());
     let service = RagServer::new(engine).serve(stdio()).await?;
     service.waiting().await?;
     Ok(())

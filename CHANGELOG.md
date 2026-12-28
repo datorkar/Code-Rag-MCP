@@ -2,7 +2,7 @@
 
 What changed for users in each version. The section of a version becomes its GitHub release notes, so every version needs one.
 
-## Unreleased
+## 0.4.0 - 2026-12-28
 
 **Local Code RAG is now All-Index**: it indexes documents as well as code.
 
@@ -16,7 +16,7 @@ What changed for users in each version. The section of a version becomes its Git
 - After a build the app says how many files had no usable text (scanned, password protected or binary).
 
 ### Changed
-- The search tool for agents is called `all-index`, the data folder `%APPDATA%\all-index` and the environment variables start with `ALL_INDEX_`. Copy the AGENTS.md text into your projects again.
+- The search tool for agents is called `all-index` (`allindexmcp.exe`, was `rag-mcp.exe`), the data folder `%APPDATA%\all-index` and the environment variables start with `ALL_INDEX_`. Copy the AGENTS.md text into your projects again.
 
 ### Fixed
 - Text files in UTF-16 or Windows-1252 are read correctly.

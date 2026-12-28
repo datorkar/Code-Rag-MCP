@@ -1,5 +1,5 @@
-// Builds `rag-mcp` in release mode and stages it for Tauri bundling:
-//   src-tauri/binaries/rag-mcp-<triple>[.exe]   (externalBin -> next to the app exe)
+// Builds `allindexmcp` (package rag-mcp) in release mode and stages it for Tauri bundling:
+//   src-tauri/binaries/allindexmcp-<triple>[.exe]   (externalBin -> next to the app exe)
 //   src-tauri/binaries/ort/*                    (ONNX Runtime GPU provider libs -> next to the app exe)
 //
 // ONNX Runtime flavour follows the platform: Windows builds use Windows ML
@@ -24,8 +24,8 @@ execSync(["cargo", "build", "--release", "-p", "rag-mcp", ...targetArgs].join(" 
 
 const outDir = triple === host ? join("target", "release") : join("target", triple, "release");
 mkdirSync("src-tauri/binaries/ort", { recursive: true });
-const dst = join("src-tauri", "binaries", `rag-mcp-${triple}${ext}`);
-copyFileSync(join(outDir, `rag-mcp${ext}`), dst);
+const dst = join("src-tauri", "binaries", `allindexmcp-${triple}${ext}`);
+copyFileSync(join(outDir, `allindexmcp${ext}`), dst);
 console.log(`sidecar: ${dst}`);
 
 // Bundled-ORT builds (non-Windows): CUDA provider libs (symlinks into the ort
