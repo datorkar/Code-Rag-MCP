@@ -172,7 +172,7 @@ pub fn supported_models() -> Vec<ModelSpec> {
             id: display_id(&info.model, &info.model_code),
             dim: info.dim,
             max_context: max_context(&info.model),
-            max_chunk_chars: max_chunk_chars(max_context(&info.model)),
+            max_chunk_chars: max_chunk_chars(max_context(&info.model), is_multilingual(&info.model)),
             description: info.description.clone(),
             size_gb: size_gb(&info.model),
             recommended: RECOMMENDED.contains(&info.model),
@@ -224,7 +224,7 @@ pub fn model_spec(name: &str) -> Result<ModelSpec> {
         id: display_id(&model, &info.model_code),
         dim: info.dim,
         max_context: max_context(&model),
-        max_chunk_chars: max_chunk_chars(max_context(&model)),
+        max_chunk_chars: max_chunk_chars(max_context(&model), is_multilingual(&model)),
         description: info.description.clone(),
         size_gb: size_gb(&model),
         recommended: RECOMMENDED.contains(&model),
@@ -438,12 +438,10 @@ pub fn is_downloaded(model_name: &str, variant: ModelVariant, cache_dir: &Path) 
     let Ok(model) = resolve_model(model_name) else { return false };
     let Ok(info) = TextEmbedding::get_model_info(&model) else { return false };
     let repo = download::cache(cache_dir).model(info.model_code.clone());
-    // Some models keep their weights in a second file.
-    let files = match variant.onnx_file() {
-        Some(f) => vec![f.to_string()],
-        None => with_extra(&info.model_file, &info.additional_files),
-    };
-    repo.get("tokenizer.json").is_some() && files.iter().all(|f| repo.get(f).is_some())
+    // Some models keep their weights in a second file. Repos without the
+    // variant are loaded as FP32.
+    let fp32 = || with_extra(&info.model_file, &info.additional_files).iter().all(|f| repo.get(f).is_some());
+    repo.get("tokenizer.json").is_some() && (variant.onnx_file().is_some_and(|f| repo.get(f).is_some()) || fp32())
 }
 
 /// [`ensure_model`] for the reranker, so the first search does not have to wait for it.
@@ -487,15 +485,19 @@ async fn ensure_files(
 /// for code (identifiers and symbols split into many tokens), minus room for
 /// the `// File:` / `// In:` header lines and special tokens, rounded down to 100.
 /// 512-token models -> 1100 chars; 8192-token models -> 22300 chars.
-pub fn max_chunk_chars(max_context_tokens: usize) -> usize {
-    let chars = max_context_tokens.saturating_sub(80) * 11 / 4;
+/// Multilingual models also read languages without spaces, with about
+/// 1.4 chars/token (Chinese): 512 tokens -> 600 chars.
+pub fn max_chunk_chars(max_context_tokens: usize, multilingual: bool) -> usize {
+    let tokens = max_context_tokens.saturating_sub(80);
+    let chars = if multilingual { tokens * 7 / 5 } else { tokens * 11 / 4 };
     (chars / 100 * 100).max(200)
 }
 
 /// Token budget derived from chunk size (~3 chars/token for code, plus headroom).
-/// Languages without spaces need up to twice the tokens.
+/// Languages without spaces need more (measured: Chinese 1.34-1.41 chars/token).
 pub fn max_length_for_chunk_size(chunk_size: usize, multilingual: bool) -> usize {
-    (chunk_size / if multilingual { 2 } else { 3 } + 96).next_power_of_two().clamp(256, 8192)
+    let tokens = if multilingual { chunk_size * 3 / 4 } else { chunk_size / 3 };
+    (tokens + 96).next_power_of_two().clamp(256, 8192)
 }
 
 #[cfg(test)]
@@ -515,6 +517,9 @@ mod tests {
         assert_eq!(specs[0].id, "jinaai/jina-embeddings-v2-base-code");
         assert_eq!(specs[0].max_context, 8192);
         assert_eq!(model_spec("BAAI/bge-small-en-v1.5").unwrap().max_chunk_chars, 1100);
+        assert_eq!(model_spec("intfloat/multilingual-e5-small").unwrap().max_chunk_chars, 600);
+        // Chinese text of the chunk size still fits.
+        assert!([600, 2000, 3900].iter().all(|c| max_length_for_chunk_size(*c, true) as f32 > *c as f32 / 1.34 + 40.0));
         // No duplicate ids in the list (pre-quantized variants hidden).
         let mut ids: Vec<_> = specs.iter().map(|s| s.id.to_ascii_lowercase()).collect();
         let n = ids.len();

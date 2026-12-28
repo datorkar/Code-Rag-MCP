@@ -144,7 +144,7 @@ jobs:
             echo "::error::Secret TAURI_SIGNING_PRIVATE_KEY is missing in the 'release' environment."; exit 1
           fi
           node_modules/.bin/tauri signer sign "dist/AllIndex_${TAG#v}_x64-setup.exe" > /dev/null
-      - name: verify signature + write latest.json
+      - name: verify signature + write all-index.json
         env:
           UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}
         run: |
@@ -156,7 +156,16 @@ jobs:
             --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             '{signature: $sig, url: $url} as $e
              | {version: $version, notes: $notes, pub_date: $date,
-                platforms: {"windows-x86_64": $e, "windows-x86_64-nsis": $e}}' > dist/latest.json
+                platforms: {"windows-x86_64": $e, "windows-x86_64-nsis": $e}}' > dist/all-index.json
+      # Local Code RAG (up to 0.3.1) looks for latest.json in the newest release.
+      # All-Index is another app that installs next to it, so those installs keep
+      # seeing their own last version instead of an update that can't replace them.
+      - name: keep latest.json for Local Code RAG
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v0.3.1 --repo "$GITHUB_REPOSITORY" --pattern latest.json --dir dist
+          test "$(jq -r .version dist/latest.json)" = 0.3.1
           ls -l dist
       - name: publish release
         env:

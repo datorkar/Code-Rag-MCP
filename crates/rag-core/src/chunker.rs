@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 
+use crate::extract::Format;
 use text_splitter::{ChunkConfig, CodeSplitter, MarkdownSplitter, TextSplitter};
 use tree_sitter::{Language, Node, Parser};
 
@@ -133,6 +134,45 @@ fn heading_path(headings: &[(usize, usize, String)], at: usize) -> String {
     join_innermost(path.into_iter().rev().map(|p| p.1.to_string()))
 }
 
+/// The heading path of a line (from 1) of a text.
+pub(crate) fn heading_context(lines: &[String], line: usize) -> String {
+    let at = lines.iter().take(line.saturating_sub(1)).map(|l| l.len() + 1).sum();
+    heading_path(&headings(&lines.join("\n")), at)
+}
+
+/// Remove pieces with nothing but headings (split off from a long section) if
+/// the pieces below carry all of them as context. Headings with no text below
+/// them stay searchable.
+fn drop_repeated_headings<'a>(
+    pieces: Vec<(usize, &'a str)>,
+    heads: &[(usize, usize, String)],
+    len: usize,
+) -> Vec<(usize, &'a str)> {
+    // Where each heading's section ends.
+    let mut ends = vec![len; heads.len()];
+    let mut open: Vec<usize> = Vec::new();
+    for (i, (at, level, _)) in heads.iter().enumerate() {
+        while let Some(&o) = open.last().filter(|o| heads[**o].1 >= *level) {
+            ends[o] = *at;
+            open.pop();
+        }
+        open.push(i);
+    }
+    // The headings in a piece, if it has nothing else.
+    let only_headings = |off: usize, s: &str| {
+        let a = heads.partition_point(|h| h.0 < off);
+        let b = heads.partition_point(|h| h.0 < off + s.len());
+        // A piece may start after the indentation of its first heading.
+        let a = if a > 0 && heads[a - 1].0 + 3 >= off { a - 1 } else { a };
+        (b > a && s.lines().filter(|l| !l.trim().is_empty()).count() == b - a).then_some(a..b)
+    };
+    let only: Vec<_> = pieces.iter().map(|(o, s)| only_headings(*o, s)).collect();
+    let content: Vec<usize> =
+        pieces.iter().zip(&only).filter(|(p, h)| h.is_none() && !p.1.trim().is_empty()).map(|(p, _)| p.0).collect();
+    let repeated = |i: usize| content.get(content.partition_point(|c| *c < heads[i].0)).is_some_and(|c| *c < ends[i]);
+    pieces.into_iter().zip(only).filter(|(_, h)| !h.clone().is_some_and(|mut h| h.all(repeated))).map(|(p, _)| p).collect()
+}
+
 /// Enclosing scopes of byte `at`, outermost first, trimmed to `MAX_CONTEXT`
 /// (innermost scopes are kept).
 fn context_at(root: Node, src: &str, at: usize) -> String {
@@ -178,7 +218,7 @@ fn line_of(starts: &[usize], byte: usize) -> u32 {
 }
 
 pub fn chunk_text(rel_path: &str, text: &str, chunk_size: usize, overlap: usize) -> Vec<Chunk> {
-    chunk_file(rel_path, text, chunk_size, overlap, &HashSet::new())
+    chunk_file(rel_path, text, Format::of(rel_path, false), chunk_size, overlap, &HashSet::new())
 }
 
 /// Chunk one file. A leading header whose hash is in `boilerplate` (licence
@@ -186,6 +226,7 @@ pub fn chunk_text(rel_path: &str, text: &str, chunk_size: usize, overlap: usize)
 pub fn chunk_file(
     rel_path: &str,
     text: &str,
+    format: Format,
     chunk_size: usize,
     overlap: usize,
     boilerplate: &HashSet<String>,
@@ -199,13 +240,13 @@ pub fn chunk_file(
     let skip = crate::boilerplate::content_start(rel_path, text, boilerplate);
     let body = &text[skip..];
     let lang = language_for(rel_path);
-    let markdown = crate::extract::is_markdown(rel_path);
+    let markdown = format.has_headings();
     let heads = if markdown { headings(body) } else { Vec::new() };
     let pieces: Vec<(usize, &str)> = if markdown {
         let splitter = MarkdownSplitter::new(config());
         // Pages and slides are split one by one: a result is on one page.
         let mut cuts = vec![0];
-        if crate::extract::Kind::of(rel_path).is_some_and(|k| k.is_paged()) {
+        if format.is_paged() {
             cuts.extend(heads.iter().filter(|h| h.1 == 1 && h.0 > 0).map(|h| h.0));
         }
         cuts.push(body.len());
@@ -217,13 +258,7 @@ pub fn chunk_file(
     } else {
         TextSplitter::new(config()).chunk_indices(body).collect()
     };
-    // Headings split off from a long section: the chunks below carry them as context.
-    let only_headings = |s: &str| s.lines().all(|l| l.trim().is_empty() || l.trim_start().starts_with('#'));
-    let pieces: Vec<_> = if markdown && pieces.iter().any(|p| !only_headings(p.1)) {
-        pieces.into_iter().filter(|p| !only_headings(p.1)).collect()
-    } else {
-        pieces
-    };
+    let pieces = if markdown { drop_repeated_headings(pieces, &heads, body.len()) } else { pieces };
     // Parse once more for scope context (the splitter's tree is not exposed).
     let tree = lang.and_then(|l| {
         let mut p = Parser::new();
@@ -327,11 +362,27 @@ mod tests {
     }
 
     #[test]
+    fn headings_without_text_stay_searchable() {
+        let src = "# Slide 1: Damage flow\n\n# Slide 2: Goals\n\nShip it.\n";
+        let chunks = chunk_text("a.pptx", src, 1000, 0);
+        assert_eq!(chunks.iter().map(|c| c.context.as_str()).collect::<Vec<_>>(), ["Slide 1: Damage flow", "Slide 2: Goals"]);
+        assert_eq!(chunk_text("a.pptx", "# Slide 1: Only a title\n", 1000, 0).len(), 1);
+        // An empty section next to a full one.
+        let md = format!("# A\n\n## Todo\n\n## Done\n\n{}", "Some words here. ".repeat(20));
+        let chunks = chunk_text("a.md", &md, 100, 0);
+        assert!(chunks.iter().any(|c| c.text.contains("Todo")), "{chunks:?}");
+        // Code is not a heading.
+        let chunks = chunk_text("a.md", "Text.\n\n```c\n#include <a.h>\n#include <b.h>\n```\n", 45, 0);
+        assert!(chunks.iter().any(|c| c.text.contains("#include <a.h>")), "{chunks:?}");
+        assert_eq!(heading_context(&["# A".into(), "x".into(), "## B".into(), "y".into()], 4), "A > B");
+    }
+
+    #[test]
     fn boilerplate_header_is_skipped_with_correct_lines() {
         let src = "// Copyright Epic Games, Inc. All Rights Reserved.\n\n#pragma once\n\nint Answer() { return 42; }\n";
         let (_, h) = crate::boilerplate::header_block("A.h", src).unwrap();
         let set: HashSet<String> = [h].into_iter().collect();
-        let chunks = chunk_file("A.h", src, 500, 0, &set);
+        let chunks = chunk_file("A.h", src, Format::Source, 500, 0, &set);
         assert!(!chunks[0].text.contains("Copyright"));
         assert_eq!(chunks[0].start_line, 3);
         assert!(chunks[0].text.starts_with("#pragma once"));

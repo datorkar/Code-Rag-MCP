@@ -87,7 +87,7 @@ pub fn walk(cfg: &IndexConfig, cancel: &AtomicBool) -> Result<Vec<WalkedFile>> {
             continue;
         }
         let Ok(meta) = entry.metadata() else { continue };
-        let max = if crate::extract::is_document(&rel) {
+        let max = if cfg.format(&rel).is_document() {
             cfg.max_file_bytes.max(crate::extract::MAX_DOCUMENT_BYTES)
         } else {
             cfg.max_file_bytes

@@ -175,6 +175,9 @@ pub struct IndexConfig {
     pub chunk_overlap: usize,
     /// Files larger than this are skipped (generated code, amalgamations, ...).
     pub max_file_bytes: u64,
+    /// HTML files are source code (tags and scripts are searchable) instead of
+    /// pages whose text counts.
+    pub html_source: bool,
     /// Embedding model precision for this index (see [`Precision`]).
     pub precision: Precision,
     pub auto_update_on_search: bool,
@@ -197,6 +200,7 @@ impl Default for IndexConfig {
             chunk_size: 2000,
             chunk_overlap: 200,
             max_file_bytes: 2 * 1024 * 1024,
+            html_source: false,
             precision: Precision::Standard,
             auto_update_on_search: true,
             auto_update_cooldown_hours: DEFAULT_COOLDOWN_HOURS,
@@ -268,6 +272,11 @@ impl IndexConfig {
         Ok(())
     }
 
+    /// How a file of this index is read.
+    pub fn format(&self, path: &str) -> crate::extract::Format {
+        crate::extract::Format::of(path, self.html_source)
+    }
+
     /// The model file to load for this index under the given app settings.
     pub fn model_variant(&self, app: &AppConfig) -> ModelVariant {
         match self.precision {
@@ -299,7 +308,9 @@ impl IndexConfig {
         ix.embed_model = parts.next()?.to_string();
         ix.chunk_size = parts.next()?.parse().ok()?;
         ix.chunk_overlap = parts.next()?.parse().ok()?;
-        ix.precision = if parts.any(|p| p == "int8") { Precision::Int8 } else { Precision::Standard };
+        let flags: Vec<&str> = parts.collect();
+        ix.html_source = flags.contains(&"htmlsrc");
+        ix.precision = if flags.contains(&"int8") { Precision::Int8 } else { Precision::Standard };
         Some(ix)
     }
 
@@ -313,7 +324,8 @@ impl IndexConfig {
         let class = if self.precision == Precision::Int8 { "|int8" } else { "" };
         // Models that gained a document prefix rebuild once.
         let dp = if crate::embedder::has_v3_doc_prefix(&self.embed_model) { "|dp" } else { "" };
-        format!("v3|{}|{}|{}{class}{dp}", self.embed_model, self.chunk_size, self.chunk_overlap)
+        let html = if self.html_source { "|htmlsrc" } else { "" };
+        format!("v3|{}|{}|{}{class}{dp}{html}", self.embed_model, self.chunk_size, self.chunk_overlap)
     }
 }
 
@@ -463,5 +475,16 @@ mod precision_tests {
         assert_eq!(ix.model_variant(&app), ModelVariant::Fp32, "force_fp32");
         ix.precision = Precision::Int8;
         assert_eq!(ix.model_variant(&app), ModelVariant::Int8);
+    }
+
+    #[test]
+    fn html_source_survives_the_fingerprint() {
+        for html_source in [false, true] {
+            let ix = IndexConfig { html_source, precision: Precision::Int8, ..Default::default() };
+            let built = IndexConfig::default().as_built(&ix.fingerprint()).unwrap();
+            assert_eq!((built.html_source, built.precision), (html_source, Precision::Int8));
+            assert_eq!(built.fingerprint(), ix.fingerprint());
+            assert_eq!(ix.format("a.html").is_document(), !html_source);
+        }
     }
 }

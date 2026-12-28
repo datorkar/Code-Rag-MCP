@@ -628,6 +628,7 @@ fn partly_downloaded_model_is_not_ready() {
         std::fs::write(snap.join(e), "x").unwrap();
     }
     assert!(is_downloaded("BAAI/bge-m3", ModelVariant::Fp32, dir.path()));
+    assert!(is_downloaded("BAAI/bge-m3", ModelVariant::Fp16, dir.path()), "falls back to FP32");
 }
 
 /// "Save only" after a model change: searches use the model of the stored vectors.

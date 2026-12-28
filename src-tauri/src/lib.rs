@@ -300,7 +300,7 @@ fn start_index(
                 ok: true,
                 cancelled: false,
                 message: format!(
-                    "+{} ~{} -{} files{}{} · {} chunks embedded, {} reused · {} total · {:.1}s ({})",
+                    "+{} ~{} -{} files{}{}{} · {} chunks embedded, {} reused · {} total · {:.1}s ({})",
                     r.files_added, r.files_modified, r.files_removed,
                     if r.files_unreadable > 0 {
                         format!(" · {} could not be read (in use?), retried next time", r.files_unreadable)
@@ -309,6 +309,11 @@ fn start_index(
                     },
                     if r.files_no_text > 0 {
                         format!(" · {} without usable text (scanned, password protected or binary)", r.files_no_text)
+                    } else {
+                        String::new()
+                    },
+                    if r.files_partial > 0 {
+                        format!(" · {} only partly readable (damaged or very long)", r.files_partial)
                     } else {
                         String::new()
                     },
@@ -739,7 +744,7 @@ fn updater_configured(app: &AppHandle) -> bool {
         .is_some_and(|k| !k.trim().is_empty())
 }
 
-/// Look for a newer signed release (GitHub `latest.json`). `manual = false`
+/// Look for a newer signed release (GitHub `all-index.json`). `manual = false`
 /// (startup) respects the "check for updates" setting and runs at most daily.
 #[tauri::command]
 async fn check_update(
@@ -972,6 +977,8 @@ pub fn run() {
             tracing::error!("ONNX Runtime unavailable: {e:#}");
         }
     });
+    // Documents are parsed in a process of their own.
+    rag_core::isolate::set_helper(mcp_exe_path());
     let engine = Engine::new().expect("failed to initialise data directory");
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())

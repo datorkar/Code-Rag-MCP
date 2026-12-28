@@ -6530,6 +6530,7 @@ dependencies = [
  "htmd",
  "ignore",
  "lancedb",
+ "libc",
  "libloading 0.9.1",
  "ort",
  "pdf-extract",
@@ -6565,10 +6566,12 @@ dependencies = [
  "schemars 1.2.3",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
  "workspace-hack",
+ "zip",
 ]
 
 [[package]]
@@ -10055,6 +10058,7 @@ dependencies = [
  "zerofrom",
  "zerotrie",
  "zerovec",
+ "zlib-rs",
 ]
 
 [[package]]

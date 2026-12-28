@@ -402,6 +402,9 @@ impl Engine {
         let candidates = if app.reranker_model.is_some() { limit.max(app.rerank_candidates) } else { limit };
         let sql = filter.to_sql(&ix.root_path);
         let mut hits = store.search(query, &vector, candidates, sql.as_deref()).await?;
+        for h in &mut hits {
+            h.document = ix.format(&h.path).is_document();
+        }
 
         if let Some(model) = app.reranker_model.clone().filter(|_| hits.len() > 1) {
             match self.rerank(&model, app.execution_provider, app.fp16_enabled(), query, &hits).await {
@@ -419,9 +422,10 @@ impl Engine {
         }
         // Overlapping / adjacent excerpts of one file become one result.
         let hits = {
-            let (root, query) = (ix.root_path.clone(), query.to_string());
+            let (paths, ix, query) = (self.paths.clone(), ix.clone(), query.to_string());
             tokio::task::spawn_blocking(move || {
-                merge_adjacent(hits, Path::new(&root), limit)
+                let manifest = hits.iter().any(|h| h.document).then(|| Manifest::load_cached(&paths, &ix.id)).flatten();
+                merge_adjacent(hits, &ix, manifest, limit)
                     .into_iter()
                     .map(|h| snippet::trim_hit(h, &query, app.snippet_max_lines))
                     .collect()
@@ -542,22 +546,38 @@ impl SearchFilter {
     }
 }
 
-/// Source files read while preparing results.
-#[derive(Default)]
-struct SourceLines(HashMap<String, Option<Arc<Vec<String>>>>);
+/// Files as they are now, looked at while preparing results.
+struct Files<'a> {
+    ix: &'a IndexConfig,
+    manifest: Option<Arc<Manifest>>,
+    lines: HashMap<String, Option<Arc<Vec<String>>>>,
+    current: HashMap<String, bool>,
+}
 
-impl SourceLines {
-    fn get(&mut self, root: &Path, rel: &str) -> Option<&Vec<String>> {
-        self.0
-            .entry(rel.to_string())
-            .or_insert_with(|| crate::extract::read_lines(rel, &root.join(rel)))
-            .as_deref()
+impl<'a> Files<'a> {
+    fn new(ix: &'a IndexConfig, manifest: Option<Arc<Manifest>>) -> Self {
+        Self { ix, manifest, lines: HashMap::new(), current: HashMap::new() }
+    }
+
+    fn lines(&mut self, rel: &str) -> Option<Arc<Vec<String>>> {
+        if let Some(l) = self.lines.get(rel) {
+            return l.clone();
+        }
+        let l = crate::extract::read_lines(&Path::new(&self.ix.root_path).join(rel), self.ix.format(rel));
+        self.lines.insert(rel.to_string(), l.clone());
+        l
+    }
+
+    /// The file is the one that was indexed, so its chunks are right as they are.
+    fn is_current(&mut self, rel: &str) -> bool {
+        let Some(m) = &self.manifest else { return false };
+        *self.current.entry(rel.to_string()).or_insert_with(|| m.is_current(Path::new(&self.ix.root_path), rel))
     }
 }
 
 /// Compare a hit with the file as it is now. Code that only moved gets its new
-/// line numbers; code that is gone or edited is marked `outdated`.
-fn locate(h: &mut SearchHit, lines: Option<&Vec<String>>) {
+/// line numbers (and headings); code that is gone or edited is marked `outdated`.
+fn locate(h: &mut SearchHit, lines: Option<&Vec<String>>, headings: bool) {
     let Some(lines) = lines else {
         h.outdated = true;
         return;
@@ -565,39 +585,71 @@ fn locate(h: &mut SearchHit, lines: Option<&Vec<String>>) {
     let text = h.text.replace('\r', "");
     let text = text.trim();
     let (a, b) = (h.start_line as usize, h.end_line as usize);
-    if a >= 1 && a <= b && b <= lines.len() && lines[a - 1..b].join("\n").contains(text) {
-        return;
-    }
-    // Several identical copies: take the one closest to the old position.
-    let all = lines.join("\n");
-    let mut line = 1;
-    let mut pos = 0;
-    let found = all
-        .match_indices(text)
-        .map(|(i, _)| {
-            line += all[pos..i].matches('\n').count();
-            pos = i;
-            line
-        })
-        .min_by_key(|l| l.abs_diff(a));
-    match found {
-        Some(l) if !text.is_empty() => {
-            h.start_line = l as u32;
-            h.end_line = (l + text.matches('\n').count()) as u32;
+    if !(a >= 1 && a <= b && b <= lines.len() && lines[a - 1..b].join("\n").contains(text)) {
+        // Several identical copies: take the one closest to the old position.
+        let all = lines.join("\n");
+        let mut line = 1;
+        let mut pos = 0;
+        let found = all
+            .match_indices(text)
+            .map(|(i, _)| {
+                line += all[pos..i].matches('\n').count();
+                pos = i;
+                line
+            })
+            .min_by_key(|l| l.abs_diff(a));
+        match found {
+            Some(l) if !text.is_empty() => {
+                h.start_line = l as u32;
+                h.end_line = (l + text.matches('\n').count()) as u32;
+            }
+            _ => {
+                h.outdated = true;
+                return;
+            }
         }
-        _ => h.outdated = true,
+    }
+    // The page or section may have another number or name now.
+    if headings {
+        h.context = crate::chunker::heading_context(lines, h.start_line as usize);
+    }
+}
+
+/// Text of two chunks of one unchanged file that overlap or follow each other.
+fn join_chunks(a: &SearchHit, b: &SearchHit) -> Option<String> {
+    let (a, b) = if (a.start_line, b.end_line) <= (b.start_line, a.end_line) { (a, b) } else { (b, a) };
+    if a.text.contains(&b.text) {
+        return Some(a.text.clone());
+    }
+    if b.text.contains(&a.text) {
+        return Some(b.text.clone());
+    }
+    // Chunks of the same lines share their overlap; a few characters may be chance.
+    let shared = b.text.char_indices().map(|(i, _)| i).take(4000).filter(|i| *i >= 10).filter(|i| a.text.ends_with(&b.text[..*i])).last();
+    match shared {
+        Some(n) => Some(format!("{}{}", a.text, &b.text[n..])),
+        None if b.start_line == a.end_line + 1 => Some(format!("{}\n{}", a.text, b.text)),
+        None => None,
     }
 }
 
 /// Merge hits whose line ranges overlap or touch within one file, keeping
-/// rank order (a merged hit takes the better rank and score). The merged text
-/// is read from disk, so hits from files edited since indexing stay separate.
-fn merge_adjacent(hits: Vec<SearchHit>, root: &Path, limit: usize) -> Vec<SearchHit> {
+/// rank order (a merged hit takes the better rank and score). Source files are
+/// read from disk, so hits from files edited since indexing stay separate;
+/// documents only if they changed, because converting them takes long.
+fn merge_adjacent(hits: Vec<SearchHit>, ix: &IndexConfig, manifest: Option<Arc<Manifest>>, limit: usize) -> Vec<SearchHit> {
     let mut out: Vec<SearchHit> = Vec::new();
-    let mut files = SourceLines::default();
+    let mut files = Files::new(ix, manifest);
     for mut h in hits {
-        let lines = files.get(root, &h.path);
-        locate(&mut h, lines);
+        if out.len() >= limit && !out.iter().any(|k| k.path == h.path) {
+            continue;
+        }
+        let unchanged = h.document && files.is_current(&h.path);
+        let lines = if unchanged { None } else { files.lines(&h.path) };
+        if !unchanged {
+            let headings = ix.format(&h.path).has_headings();
+            locate(&mut h, lines.as_deref(), headings);
+        }
         let target = out.iter_mut().find(|k| {
             k.path == h.path
                 && !k.outdated
@@ -607,11 +659,16 @@ fn merge_adjacent(hits: Vec<SearchHit>, root: &Path, limit: usize) -> Vec<Search
                 && h.start_line <= k.end_line + 1
                 && h.end_line + 1 >= k.start_line
         });
-        if let (Some(k), Some(lines)) = (target, lines) {
-            k.start_line = k.start_line.min(h.start_line);
-            k.end_line = k.end_line.max(h.end_line);
-            k.text = lines[k.start_line as usize - 1..k.end_line as usize].join("\n");
-            continue;
+        if let Some(k) = target {
+            let (start, end) = (k.start_line.min(h.start_line), k.end_line.max(h.end_line));
+            let text = match &lines {
+                Some(l) => Some(l[start as usize - 1..end as usize].join("\n")),
+                None => join_chunks(k, &h),
+            };
+            if let Some(text) = text {
+                (k.start_line, k.end_line, k.text) = (start, end, text);
+                continue;
+            }
         }
         if out.len() < limit {
             out.push(h);
@@ -623,6 +680,56 @@ fn merge_adjacent(hits: Vec<SearchHit>, root: &Path, limit: usize) -> Vec<Search
 #[cfg(test)]
 mod search_tests {
     use super::*;
+
+    fn at(root: &Path) -> IndexConfig {
+        IndexConfig { root_path: root.display().to_string(), ..Default::default() }
+    }
+
+    fn page(a: u32, b: u32, context: &str, text: &str) -> SearchHit {
+        SearchHit {
+            path: "a.html".into(),
+            start_line: a,
+            end_line: b,
+            score: 1.0,
+            text: text.into(),
+            context: context.into(),
+            chunk_lines: None,
+            outdated: false,
+            document: true,
+        }
+    }
+
+    #[test]
+    fn unchanged_documents_are_not_converted() {
+        let dir = tempfile::tempdir().unwrap();
+        // Converting this would not find the texts below.
+        std::fs::write(dir.path().join("a.html"), "<p>x</p>").unwrap();
+        let entry = crate::manifest::FileEntry {
+            hash: crate::walker::hash_file(&dir.path().join("a.html")).unwrap(),
+            size: 8,
+            mtime_ns: 0,
+        };
+        let m = Manifest { files: [("a.html".to_string(), entry)].into(), ..Default::default() };
+        let hits = vec![
+            page(3, 4, "A", "tail of the first part\nlast line"),
+            page(1, 3, "A", "start\n\ntail of the first part"),
+            page(5, 5, "B", "other section"),
+            page(5, 5, "A", "next line"),
+        ];
+        let out = merge_adjacent(hits, &at(dir.path()), Some(Arc::new(m)), 5);
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert_eq!(out[0].text, "start\n\ntail of the first part\nlast line\nnext line");
+        assert_eq!((out[0].start_line, out[0].end_line), (1, 5));
+        assert!(!out[1].outdated);
+    }
+
+    #[test]
+    fn moved_passage_names_its_new_section() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.html"), "<h1>New</h1><p>Added.</p><h1>Old, renamed</h1><p>The passage.</p>").unwrap();
+        let out = merge_adjacent(vec![page(3, 3, "Old", "The passage.")], &at(dir.path()), None, 5);
+        assert_eq!((out[0].outdated, out[0].context.as_str()), (false, "Old, renamed"));
+    }
 
     #[test]
     fn filter_sql() {
@@ -659,7 +766,7 @@ mod search_tests {
             document: false,
         };
         let hits = vec![hit("a.cpp", 10, 15, 0.9), hit("b.cpp", 1, 5, 0.8), hit("a.cpp", 14, 20, 0.7), hit("a.cpp", 25, 28, 0.6)];
-        let out = merge_adjacent(hits, dir.path(), 5);
+        let out = merge_adjacent(hits, &at(dir.path()), None, 5);
         assert_eq!(out.len(), 3);
         assert_eq!((out[0].start_line, out[0].end_line), (10, 20));
         assert!(out[0].text.starts_with("line 10") && out[0].text.ends_with("line 20"));
@@ -684,7 +791,8 @@ mod search_tests {
         };
         let out = merge_adjacent(
             vec![hit("a.cpp", 1, 2, "one\r\ntwo"), hit("a.cpp", 3, 5, "three\r\nfour\r\nfive"), hit("gone.cpp", 1, 1, "x")],
-            dir.path(),
+            &at(dir.path()),
+            None,
             5,
         );
         assert_eq!(out.len(), 3);
@@ -692,7 +800,7 @@ mod search_tests {
         assert!(out[1].outdated && out[1].text.contains("five"), "stored text is kept");
         assert!(out[2].outdated);
         // Both moved: merged at the new position.
-        let out = merge_adjacent(vec![hit("a.cpp", 1, 2, "one\ntwo"), hit("a.cpp", 3, 4, "three\nfour")], dir.path(), 5);
+        let out = merge_adjacent(vec![hit("a.cpp", 1, 2, "one\ntwo"), hit("a.cpp", 3, 4, "three\nfour")], &at(dir.path()), None, 5);
         assert_eq!((out.len(), out[0].start_line, out[0].end_line), (1, 3, 6));
         assert_eq!(out[0].text, "one\ntwo\nthree\nfour");
     }

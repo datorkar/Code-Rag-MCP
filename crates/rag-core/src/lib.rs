@@ -14,6 +14,7 @@ pub mod hardware;
 pub mod engine;
 pub mod extract;
 pub mod idents;
+pub mod isolate;
 pub mod lock;
 pub mod manifest;
 pub mod paths;

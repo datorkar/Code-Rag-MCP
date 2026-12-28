@@ -14,6 +14,8 @@ export interface IndexConfig {
   chunk_size: number;
   chunk_overlap: number;
   max_file_bytes: number;
+  /** HTML files are source code, not pages to read. */
+  html_source: boolean;
   precision: Precision;
   auto_update_on_search: boolean;
   auto_update_cooldown_hours: number;

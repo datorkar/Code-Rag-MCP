@@ -28,6 +28,7 @@ export function IndexModal({ initial, isNew, models, settings, onClose, onSave }
     built &&
     (ix.embed_model !== initial.embed_model ||
       ix.chunk_size !== initial.chunk_size ||
+      ix.html_source !== initial.html_source ||
       ix.chunk_overlap !== initial.chunk_overlap ||
       (ix.precision === "int8") !== (initial.precision === "int8"));
   const model = useMemo(() => models.find((m) => m.id === ix.embed_model), [models, ix.embed_model]);
@@ -240,6 +241,12 @@ export function IndexModal({ initial, isNew, models, settings, onClose, onSave }
             />
           )}
         </Field>
+        {ix.allowed_extensions.some((e) => [".html", ".htm", ".xhtml"].includes(e)) && (
+          <label className="col-span-2 flex items-center gap-2 text-sm">
+            <input type="checkbox" className="accent-indigo-500" checked={ix.html_source} onChange={(e) => set("html_source", e.target.checked)} />
+            HTML files are source code: search their tags and scripts, not only the text of the page
+          </label>
+        )}
 
         <Field
           label="Include folders (optional; relative to the root, empty = everything)"

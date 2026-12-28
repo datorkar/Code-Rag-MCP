@@ -400,7 +400,7 @@ impl ChunkStore {
                     context: context.value(i).to_string(),
                     chunk_lines: None,
                     outdated: false,
-                    document: crate::extract::is_document(path.value(i)),
+                    document: false,
                 });
             }
         }

@@ -205,9 +205,9 @@ impl RagServer {
                 "Index '{}' synced in {:.1}s{}: scanned {} files (+{} added, ~{} modified, -{} removed), embedded {} chunks ({} reused), {} chunks total.",
                 r.index_id,
                 r.duration_secs,
-                match (r.files_unreadable, r.files_no_text) {
-                    (0, 0) => String::new(),
-                    (a, b) => format!(" ({a} files could not be read, {b} have no usable text)"),
+                match (r.files_unreadable, r.files_no_text, r.files_partial) {
+                    (0, 0, 0) => String::new(),
+                    (a, b, c) => format!(" ({a} files could not be read, {b} have no usable text, {c} are incomplete)"),
                 },
                 r.files_scanned,
                 r.files_added,
@@ -236,8 +236,18 @@ impl ServerHandler for RagServer {
     }
 }
 
+fn main() -> anyhow::Result<()> {
+    // Parses one document for another process of this app (see `isolate`).
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|a| a == rag_core::isolate::COMMAND) {
+        rag_core::isolate::child_main(std::path::Path::new(&args.next().unwrap_or_default()));
+    }
+    rag_core::isolate::set_helper(std::env::current_exe()?);
+    serve()
+}
+
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn serve() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_ansi(false)

@@ -73,6 +73,34 @@ impl Manifest {
         state
     }
 
+    /// Read-only copy for searches, kept in memory until the file changes.
+    pub fn load_cached(paths: &Paths, index_id: &str) -> Option<std::sync::Arc<Manifest>> {
+        use std::sync::{Arc, Mutex};
+        type Entry = (std::path::PathBuf, std::time::SystemTime, u64, Arc<Manifest>);
+        // The last one is enough: searches go to one index at a time.
+        static CACHE: Mutex<Option<Entry>> = Mutex::new(None);
+        let file = paths.manifest_file(index_id);
+        let meta = std::fs::metadata(&file).ok()?;
+        let (mtime, len) = (meta.modified().ok()?, meta.len());
+        if let Some((f, t, l, m)) = &*CACHE.lock().unwrap() {
+            if (f, *t, *l) == (&file, mtime, len) {
+                return Some(m.clone());
+            }
+        }
+        let m = Arc::new(Self::load(paths, index_id).ok()?);
+        *CACHE.lock().unwrap() = Some((file, mtime, len, m.clone()));
+        Some(m)
+    }
+
+    /// Whether a file is still the one that was indexed.
+    pub fn is_current(&self, root: &std::path::Path, rel: &str) -> bool {
+        let path = root.join(rel);
+        let (Some(e), Ok(meta)) = (self.files.get(rel), std::fs::metadata(&path)) else { return false };
+        let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+        e.size == meta.len()
+            && ((mtime != 0 && e.mtime_ns == mtime) || crate::walker::hash_file(&path).is_ok_and(|h| h == e.hash))
+    }
+
     pub fn save(&self, paths: &Paths, index_id: &str) -> Result<()> {
         write_atomic(&paths.manifest_file(index_id), &serde_json::to_vec(self)?)
     }

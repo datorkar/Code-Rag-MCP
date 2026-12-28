@@ -132,6 +132,8 @@ pub struct SyncReport {
     pub files_unreadable: usize,
     /// Changed files without usable text (scanned, password protected, binary).
     pub files_no_text: usize,
+    /// Documents of which a part is missing (unreadable sheets or pages, cut off).
+    pub files_partial: usize,
     pub chunks_embedded: usize,
     /// Chunks whose vector was reused (unchanged text or duplicate in this sync).
     pub chunks_reused: usize,
@@ -530,8 +532,9 @@ async fn sync_inner(
     let overlap = if cfg.chunk_overlap >= chunk_size { chunk_size / 10 } else { cfg.chunk_overlap };
     let boilerplate: std::collections::HashSet<String> = manifest.boilerplate.iter().cloned().collect();
     let no_text = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let partial = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (chunks, unreadable): (Vec<Chunk>, Vec<String>) = {
-        let no_text = no_text.clone();
+        let (no_text, partial, cfg) = (no_text.clone(), partial.clone(), cfg.clone());
         let cancel = cancel.clone();
         let threads = app.intra_threads();
         let (cb, base) = (rep.cb.clone(), rep.p.clone());
@@ -556,8 +559,15 @@ async fn sync_inner(
                         if cancel.load(Ordering::Relaxed) {
                             return Ok(Vec::new());
                         }
-                        let out = match extract::read_text(rel, path) {
-                            Ok(text) => Ok(chunk_file(rel, &text, chunk_size, overlap, &boilerplate)),
+                        let format = cfg.format(rel);
+                        let out = match extract::read_text(path, format, Some(&cancel)) {
+                            Ok(t) => {
+                                if !t.warnings.is_empty() {
+                                    tracing::warn!("{rel}: {}", t.warnings.join("; "));
+                                    partial.fetch_add(1, Ordering::Relaxed);
+                                }
+                                Ok(chunk_file(rel, &t.text, format, chunk_size, overlap, &boilerplate))
+                            }
                             // Not tried again until the file changes.
                             Err(e @ ReadError::NoText(_)) => {
                                 tracing::warn!("{rel}: {e}");
@@ -598,6 +608,7 @@ async fn sync_inner(
     }
     report.files_unreadable = unreadable.len();
     report.files_no_text = no_text.load(Ordering::Relaxed);
+    report.files_partial = partial.load(Ordering::Relaxed);
     // Files that produced no chunks are complete already.
     for (p, n) in &remaining {
         if *n == 0 {

@@ -2,10 +2,10 @@
 fn main() {
     for f in std::env::args().skip(1) {
         let t = std::time::Instant::now();
-        let r = rag_core::extract::read_text(&f, std::path::Path::new(&f));
+        let r = rag_core::extract::read_text(f.as_ref(), rag_core::extract::Format::of(&f, false), None);
         println!("==== {f} ({:.2}s)", t.elapsed().as_secs_f32());
         match r {
-            Ok(s) => println!("{s}"),
+            Ok(t) => println!("{}\nwarnings: {:?}", t.text, t.warnings),
             Err(e) => println!("!! {e}"),
         }
     }

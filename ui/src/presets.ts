@@ -39,6 +39,7 @@ export const DEFAULT_INDEX = {
   chunk_size: 2000,
   chunk_overlap: 200,
   max_file_bytes: 2 * 1024 * 1024,
+  html_source: true,
   precision: "standard" as const,
   auto_update_on_search: true,
   auto_update_cooldown_hours: 5 / 60,
@@ -69,6 +70,7 @@ export function applyContentType(
     chunk_overlap: Math.min(DEFAULT_INDEX.chunk_overlap, Math.floor(chunk_size / 10)),
     allowed_extensions:
       type === "code" ? code : type === "documents" ? DOCUMENT_EXTENSIONS : [...code, ...DOCUMENT_EXTENSIONS],
+    html_source: type === "code",
     ignore_dirs: type === "documents" ? [] : DEFAULT_INDEX.ignore_dirs,
   };
 }

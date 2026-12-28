@@ -66,7 +66,7 @@ Choose **Documents** or **Code and documents** when you add an index. These form
 | **Word** (`.docx`, `.docm`) | the headings above it |
 | **PowerPoint** (`.pptx`, `.pptm`) | the slide and its title; speaker notes are included |
 | **Excel** (`.xlsx`, `.xlsm`, `.xlsb`, `.xls`, `.ods`) | the sheet and rows |
-| **HTML** (e.g. an exported wiki) | the headings above it; menus and footers are left out |
+| **HTML** (e.g. an exported wiki) | the headings above it; menus and footers are left out. In a *Source code* index, HTML stays source code |
 | **Markdown** | the headings above it, and lines |
 
 Any other text file (`.txt`, `.rst`, `.csv`, …) works too: add its extension.

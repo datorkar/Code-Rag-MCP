@@ -6,14 +6,16 @@ What changed for users in each version. The section of a version becomes its Git
 
 **Local Code RAG is now All-Index**: it indexes documents as well as code.
 
-> All-Index installs as a new app with its own data folder. Add your indexes and connect your agents again. In *Local Code RAG*, press **Disconnect** for each agent before you uninstall it. Exported `.lcrag` files can't be imported; export them again as `.allindex`.
+> All-Index installs as a new app with its own data folder. Add your indexes and connect your agents again. In *Local Code RAG*, press **Disconnect** for each agent before you uninstall it; it doesn't update to All-Index by itself. Exported `.lcrag` files can't be imported; export them again as `.allindex`.
 
 ### New
 - **Documents:** PDF, Word, PowerPoint, Excel and HTML files can be indexed and searched. Results name the page, slide, sheet or heading.
 - **Any language:** two multilingual models, *bge-m3* and *multilingual-e5-small*. You can ask in one language and find text in another. Documents have their own default model in the setup and in **Settings**.
 - **Add index** asks what is in the folder (source code, documents or both) and picks file types, ignored folders and model to match.
 - Markdown is split at its headings, and results show the headings above the text.
-- After a build the app says how many files had no usable text (scanned, password protected or binary).
+- After a build the app says how many files had no usable text (scanned, password protected or binary) or were only partly readable.
+- PDF and Office files are read in a separate process with limited memory and time, so a damaged or malicious file can't crash the app or your agent's search.
+- HTML is searched as source code in *Source code* indexes and as text in document indexes; you can change this per index.
 
 ### Changed
 - **Faster start:** the model downloads and loads while your files are scanned and split, not after. The app's search window loads it as soon as you open it.

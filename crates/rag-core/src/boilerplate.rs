@@ -163,7 +163,8 @@ pub fn detect<'a>(files: impl rayon::iter::IntoParallelIterator<Item = (&'a str,
             syntax_for(rel)?;
             let mut buf = Vec::with_capacity(HEAD_BYTES);
             std::fs::File::open(path).ok()?.take(HEAD_BYTES as u64).read_to_end(&mut buf).ok()?;
-            let text = String::from_utf8_lossy(&buf);
+            // Decoded like the text that is chunked, or the hashes differ.
+            let text = crate::extract::decode(&buf)?;
             Some(header_block(rel, &text).map(|(_, h)| h))
         })
         .fold(
@@ -233,5 +234,17 @@ mod tests {
         let set: HashSet<String> = [h].into_iter().collect();
         assert_eq!(&s[content_start("a.cpp", s, &set)..], "int a;\n");
         assert_eq!(content_start("a.cpp", "// Unique doc\nint a;\n", &set), 0);
+    }
+
+    #[test]
+    fn headers_in_old_encodings_are_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = b"// \xa9 2020 Studio. All rights reserved.\nint a;\n";
+        let files: Vec<_> = (0..25).map(|i| (format!("f{i}.cpp"), dir.path().join(format!("f{i}.cpp")))).collect();
+        files.iter().for_each(|f| std::fs::write(&f.1, src).unwrap());
+        use rayon::prelude::*;
+        let set: HashSet<String> = detect(files.par_iter().map(|(r, p)| (r.as_str(), p.as_path()))).into_iter().collect();
+        let text = crate::extract::decode(src).unwrap();
+        assert_eq!(&text[content_start("f1.cpp", &text, &set)..], "int a;\n");
     }
 }

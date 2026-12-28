@@ -352,13 +352,13 @@ async fn import_chunks(
 
     // Verify against the local source: every chunk's text must occur in the
     // local file. Mismatching / missing files are dropped.
-    let root = PathBuf::from(&cfg.root_path);
+    let (root, ix) = (PathBuf::from(&cfg.root_path), cfg.clone());
     let rejected: Vec<String> = tokio::task::spawn_blocking(move || {
         use rayon::prelude::*;
         texts
             .par_iter()
             .filter_map(|(rel, list)| {
-                let local = crate::extract::read_text(rel, &root.join(rel)).ok();
+                let local = crate::extract::read_text(&root.join(rel), ix.format(rel), None).ok().map(|t| t.text);
                 let ok = local.is_some_and(|s| {
                     // Scope labels are whitespace-collapsed source text.
                     let flat = s.split_whitespace().collect::<Vec<_>>().join(" ");
