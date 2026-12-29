@@ -2,7 +2,7 @@
 
 What changed for users in each version. The section of a version becomes its GitHub release notes, so every version needs one.
 
-## 0.4.1 - Unreleased
+## 0.4.1 - 2026-12-29
 
 ### Fixed
 - **Indexing with bge-m3 could fill the video memory and freeze or crash the PC**, even with 16 GB. Batches and the number of model copies now depend on your GPU's memory and the model, and text with unusually many tokens (tables, number lists, generated code) is split into smaller batches.
