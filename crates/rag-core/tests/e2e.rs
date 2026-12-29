@@ -905,3 +905,32 @@ async fn converted_rerankers_match_the_original() {
         assert!(scores[0].iter().zip(&scores[1]).all(|(a, b)| (a - b).abs() < 0.05), "{name}: {scores:?}");
     }
 }
+
+/// Builds say what they ran on, and why it is not what was asked for.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn builds_report_the_model_version() {
+    use rag_core::{ModelVariant, Precision};
+    let (_d, _s, engine) = fixture("a", 3);
+    let mut ix = engine.config().unwrap().index("a").unwrap().clone();
+    for (model, precision, variant, warns) in [
+        ("BAAI/bge-small-en-v1.5", Precision::Standard, ModelVariant::Fp32, false),
+        ("BAAI/bge-small-en-v1.5", Precision::Int8, ModelVariant::Int8, false),
+        ("Qdrant/clip-ViT-B-32-text", Precision::Int8, ModelVariant::Fp32, true),
+    ] {
+        (ix.embed_model, ix.precision, ix.chunk_size, ix.chunk_overlap) = (model.into(), precision, 200, 20);
+        engine.save_index(ix.clone(), Some("a")).unwrap();
+        let shown = Arc::new(Mutex::new(None));
+        let s = shown.clone();
+        let progress: rag_core::ProgressFn = Arc::new(move |p| *s.lock().unwrap() = p.model.clone());
+        engine.update_settings(|c| c.execution_provider = rag_core::ExecutionProvider::Cpu).unwrap();
+        let r = engine
+            .sync("a", SyncOptions { force_full: true, progress: Some(progress), ..Default::default() })
+            .await
+            .unwrap();
+        let m = r.model.expect("something was embedded");
+        assert_eq!((m.variant, m.device, m.warning.is_some()), (variant, "CPU", warns), "{m:?}");
+        assert!(model.ends_with(&m.name), "{m:?}");
+        assert_eq!(shown.lock().unwrap().as_ref().unwrap().variant, variant, "shown in the progress");
+    }
+}

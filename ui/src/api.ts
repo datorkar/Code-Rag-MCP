@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   ConnectInfo,
+  DeviceSummary,
   ExportMeta,
   ExportReport,
   ImportReport,
@@ -20,6 +21,7 @@ import type {
 export const api = {
   listIndexes: () => invoke<IndexInfo[]>("list_indexes"),
   listModels: () => invoke<ModelSpec[]>("list_models"),
+  deviceSummary: () => invoke<DeviceSummary>("device_summary"),
   listRerankers: () => invoke<string[]>("list_rerankers"),
   getSettings: () => invoke<GlobalSettings>("get_settings"),
   saveSettings: (settings: GlobalSettings) => invoke<GlobalSettings>("save_settings", { settings }),

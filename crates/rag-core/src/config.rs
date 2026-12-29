@@ -77,6 +77,17 @@ impl ModelVariant {
     }
 }
 
+impl ModelVariant {
+    /// File size and weights compared to FP32.
+    pub fn size_factor(self) -> f32 {
+        match self {
+            ModelVariant::Fp32 => 1.0,
+            ModelVariant::Fp16 => 0.5,
+            ModelVariant::Int8 => 0.25,
+        }
+    }
+}
+
 /// Searches look for changed files at most this often (5 minutes).
 pub const DEFAULT_COOLDOWN_HOURS: f64 = 5.0 / 60.0;
 
@@ -341,7 +352,7 @@ impl IndexConfig {
         // header skipping. Older indexes are rebuilt once.
         // FP32 and FP16 produce the same vectors, so only INT8 is a separate
         // class (switching to/from it rebuilds the index).
-        // `int8b`: models for which INT8 had no effect before 0.4.1.
+        // `int8b`: models for which INT8 had no effect before 0.4.2.
         let class = match self.precision {
             Precision::Int8 if crate::embedder::int8_was_fp32(&self.embed_model) => "|int8b",
             Precision::Int8 => "|int8",
@@ -351,6 +362,15 @@ impl IndexConfig {
         let dp = if crate::embedder::has_v3_doc_prefix(&self.embed_model) { "|dp" } else { "" };
         let html = if self.html_source { "|htmlsrc" } else { "" };
         format!("v3|{}|{}|{}{class}{dp}{html}", self.embed_model, self.chunk_size, self.chunk_overlap)
+    }
+}
+
+/// `ALL_INDEX_FP16=1|0`, if set.
+pub fn fp16_override() -> Option<bool> {
+    match std::env::var("ALL_INDEX_FP16").ok()?.trim() {
+        "1" | "true" | "on" => Some(true),
+        "0" | "false" | "off" => Some(false),
+        _ => None,
     }
 }
 
@@ -403,12 +423,7 @@ impl AppConfig {
     /// Whether FP16 models are used: on by default for GPU execution providers
     /// (unless `force_fp32`); `ALL_INDEX_FP16=1|0` overrides. Never on CPU.
     pub fn fp16_enabled(&self) -> bool {
-        let wanted = match std::env::var("ALL_INDEX_FP16").ok().as_deref().map(str::trim) {
-            Some("1") | Some("true") | Some("on") => true,
-            Some("0") | Some("false") | Some("off") => false,
-            _ => !self.force_fp32,
-        };
-        wanted && self.execution_provider != ExecutionProvider::Cpu && crate::runtime::gpu_available()
+        fp16_override().unwrap_or(!self.force_fp32) && self.execution_provider != ExecutionProvider::Cpu && crate::runtime::gpu_available()
     }
 
     /// Whether indexing should hold back (Low mode, or Auto on CPU-only /

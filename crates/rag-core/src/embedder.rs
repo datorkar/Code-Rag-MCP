@@ -24,6 +24,9 @@ pub struct ModelSpec {
     pub description: String,
     /// Approximate FP32 ONNX download size.
     pub size_gb: f32,
+    /// Approximate size of the FP16 / INT8 file; `None` = the model has none.
+    pub fp16_gb: Option<f32>,
+    pub int8_gb: Option<f32>,
     /// Shown first in the GUI.
     pub recommended: bool,
     /// Trained on many languages (the others: English, or English and code).
@@ -91,6 +94,21 @@ fn size_gb(m: &EmbeddingModel) -> f32 {
         MultilingualE5Large => 2.24,
         BGEM3 => 2.27,
     }
+}
+
+/// Whether a usable file of this variant exists. (Checked on Hugging Face.)
+fn has_variant(m: &EmbeddingModel, variant: ModelVariant) -> bool {
+    match (m, variant) {
+        // Google: its activations do not fit FP16.
+        (EmbeddingModel::EmbeddingGemma300M, ModelVariant::Fp16) => false,
+        // Conversions only exist for a different export of this model.
+        (EmbeddingModel::ClipVitB32, ModelVariant::Fp16 | ModelVariant::Int8) => false,
+        _ => true,
+    }
+}
+
+fn variant_gb(m: &EmbeddingModel, variant: ModelVariant) -> Option<f32> {
+    has_variant(m, variant).then(|| size_gb(m) * variant.size_factor())
 }
 
 /// (query prefix, document prefix) each model was trained with.
@@ -175,6 +193,8 @@ pub fn supported_models() -> Vec<ModelSpec> {
             max_chunk_chars: max_chunk_chars(max_context(&info.model), is_multilingual(&info.model)),
             description: info.description.clone(),
             size_gb: size_gb(&info.model),
+            fp16_gb: variant_gb(&info.model, ModelVariant::Fp16),
+            int8_gb: variant_gb(&info.model, ModelVariant::Int8),
             recommended: RECOMMENDED.contains(&info.model),
             multilingual: is_multilingual(&info.model),
         })
@@ -227,9 +247,41 @@ pub fn model_spec(name: &str) -> Result<ModelSpec> {
         max_chunk_chars: max_chunk_chars(max_context(&model), is_multilingual(&model)),
         description: info.description.clone(),
         size_gb: size_gb(&model),
+        fp16_gb: variant_gb(&model, ModelVariant::Fp16),
+        int8_gb: variant_gb(&model, ModelVariant::Int8),
         recommended: RECOMMENDED.contains(&model),
         multilingual: is_multilingual(&model),
     })
+}
+
+/// What a build is running on, for the progress display.
+#[derive(Debug, Clone, Serialize)]
+pub struct RunningModel {
+    /// Without the publisher (`bge-m3`).
+    pub name: String,
+    pub variant: ModelVariant,
+    /// `CPU`, `GPU` or `NPU`.
+    pub device: &'static str,
+    /// Copies of the model working in parallel.
+    pub sessions: usize,
+    /// Set when it does not run in the precision it should.
+    pub warning: Option<String>,
+}
+
+impl RunningModel {
+    pub fn new(e: &Embedder, wanted: ModelVariant, ep: ExecutionProvider, sessions: usize) -> Self {
+        let label = |v: ModelVariant| format!("{v:?}").to_uppercase();
+        Self {
+            name: e.spec.id.rsplit('/').next().unwrap_or(&e.spec.id).to_string(),
+            variant: e.variant,
+            device: crate::runtime::planned_device(ep),
+            sessions,
+            warning: e
+                .fallback
+                .as_ref()
+                .map(|why| format!("Running in {} instead of {}: {why}", label(e.variant), label(wanted))),
+        }
+    }
 }
 
 /// Room for the document prefix, which is added when embedding.
@@ -242,6 +294,8 @@ pub struct Embedder {
     pub spec: ModelSpec,
     /// The ONNX variant actually in use.
     pub variant: ModelVariant,
+    /// Why it is not the requested one.
+    pub fallback: Option<String>,
     query_prefix: &'static str,
     doc_prefix: &'static str,
 }
@@ -268,7 +322,7 @@ impl Embedder {
     ) -> Result<Self> {
         let model = resolve_model(model_name)?;
         let spec = model_spec(model_name)?;
-        let max_length = max_length.clamp(128, spec.max_context);
+        let max_length = max_length.clamp(spec.max_context.min(128), spec.max_context);
         tracing::info!(
             "loading embedding model {} (dim {}, max_length {max_length}, ep {ep:?})",
             spec.id,
@@ -290,7 +344,20 @@ impl Embedder {
         // Loading for a search must not download the variant when the standard
         // files are there; builds fetch it first ([`ensure_model`]).
         let files = CachedFiles::of(&model, variant, cache_dir)?;
-        let source = if files.variant || !files.fp32 { variant_source(&model, &files.repo, variant) } else { None };
+        let mut fallback = None;
+        let source = match variant_source(&model, &files.repo, variant) {
+            Some(s) if files.variant || !files.fp32 => Some(s),
+            Some(_) => {
+                fallback = Some("the file has not been downloaded".to_string());
+                None
+            }
+            // No FP16 is expected for such a model; INT8 was the user's choice.
+            None if variant == ModelVariant::Int8 => {
+                fallback = Some("this model has no INT8 version".to_string());
+                None
+            }
+            None => None,
+        };
         let variant_model = match source {
             Some(source) => match load_variant_embedder(&model, &source, ep, cache_dir, max_length, threads) {
                 Ok(te) => {
@@ -299,6 +366,7 @@ impl Embedder {
                 }
                 Err(e) => {
                     tracing::warn!("{variant:?} variant of {} unavailable ({e:#}); using FP32", spec.id);
+                    fallback = Some(format!("the file could not be loaded: {e:#}"));
                     None
                 }
             },
@@ -311,17 +379,12 @@ impl Embedder {
                 .with_context(|| format!("initialising embedding model {}", spec.id))?,
         };
         let (query_prefix, doc_prefix) = prefixes(&model);
-        Ok(Self { model: te, spec, variant: loaded, query_prefix, doc_prefix })
+        Ok(Self { model: te, spec, variant: loaded, fallback, query_prefix, doc_prefix })
     }
 
     /// Memory for the weights of one copy of the model.
     pub fn weight_bytes(&self) -> u64 {
-        let fp32 = self.spec.size_gb as f64 * 1e9;
-        (match self.variant {
-            ModelVariant::Fp32 => fp32,
-            ModelVariant::Fp16 => fp32 / 2.0,
-            ModelVariant::Int8 => fp32 / 4.0,
-        }) as u64
+        (self.spec.size_gb as f64 * 1e9 * self.variant.size_factor() as f64) as u64
     }
 
     /// Peak working memory of a batch of `n` texts padded to `len` tokens.
@@ -487,18 +550,15 @@ fn converted_repo(model: &EmbeddingModel, variant: ModelVariant) -> Option<&'sta
 
 /// `None` = the model's standard files.
 fn variant_source(model: &EmbeddingModel, repo: &str, variant: ModelVariant) -> Option<VariantSource> {
-    let file = variant.onnx_file()?;
+    let file = variant.onnx_file().filter(|_| has_variant(model, variant))?;
     let mut files = vec![file.to_string()];
     if *model == EmbeddingModel::EmbeddingGemma300M {
-        if variant == ModelVariant::Fp16 {
-            return None; // Google: its activations do not fit FP16
-        }
         files.push(format!("{file}_data"));
     }
     Some(VariantSource { repo: converted_repo(model, variant).unwrap_or(repo).to_string(), files })
 }
 
-/// Indexes built with INT8 before 0.4.1 really hold FP32 vectors for these
+/// Indexes built with INT8 before 0.4.2 really hold FP32 vectors for these
 /// models, because the INT8 file could not be loaded.
 pub(crate) fn int8_was_fp32(model_name: &str) -> bool {
     resolve_model(model_name).is_ok_and(|m| {
@@ -623,6 +683,10 @@ mod tests {
         let specs = supported_models();
         assert_eq!(specs[0].id, "jinaai/jina-embeddings-v2-base-code");
         assert_eq!(specs[0].max_context, 8192);
+        let m3 = model_spec("BAAI/bge-m3").unwrap();
+        assert!((m3.fp16_gb.unwrap() - 1.13).abs() < 0.01 && (m3.int8_gb.unwrap() - 0.57).abs() < 0.01);
+        let missing = |v: fn(&ModelSpec) -> Option<f32>| specs.iter().filter(|s| v(s).is_none()).count();
+        assert_eq!((missing(|s| s.fp16_gb), missing(|s| s.int8_gb)), (2, 1));
         assert_eq!(model_spec("BAAI/bge-small-en-v1.5").unwrap().max_chunk_chars, 1100);
         assert_eq!(model_spec("intfloat/multilingual-e5-small").unwrap().max_chunk_chars, 600);
         // Chinese text of the chunk size still fits.

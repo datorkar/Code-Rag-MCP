@@ -1,4 +1,4 @@
-import type { FilePreset, GlobalSettings, IndexConfig, ModelSpec } from "./types";
+import type { DeviceSummary, FilePreset, GlobalSettings, IndexConfig, ModelSpec, Precision } from "./types";
 
 const DOCUMENT_EXTENSIONS = [".md", ".txt", ".pdf", ".docx", ".pptx", ".xlsx", ".html", ".htm"];
 
@@ -84,6 +84,29 @@ export const DEFAULT_INDEX = {
   chunk_count: 0,
 };
 
+/** The settings that decide which file of a model is used. */
+export type ModelUse = Pick<GlobalSettings, "execution_provider" | "force_fp32"> & { device: DeviceSummary | null };
+
+/** The version of a model that runs on this PC; null until the hardware is known. */
+export function modelVersion(m: ModelSpec, precision: Precision, use: ModelUse) {
+  if (precision === "int8" && m.int8_gb !== null) return { name: "INT8", gb: m.int8_gb };
+  if (!use.device) return null;
+  const gpu = use.device.gpu && use.execution_provider !== "cpu";
+  const fp16 = gpu && (use.device.fp16_override ?? !use.force_fp32) && m.fp16_gb !== null;
+  return { name: fp16 ? "FP16" : "FP32", gb: fp16 ? m.fp16_gb! : m.size_gb, gpu };
+}
+
+/** Text of a model in a drop-down list. */
+export function modelLabel(m: ModelSpec, precision: Precision, use: ModelUse): string {
+  const v = modelVersion(m, precision, use);
+  const size = v ? `${v.name} ${v.gb.toFixed(2)} GB` : `${m.size_gb.toFixed(2)} GB`;
+  return `${m.id} [${m.dim}d · ${m.max_context} ctx · ${size}${m.multilingual ? " · multilingual" : ""}]`;
+}
+
+/** INT8 only where the model has it. */
+export const withPrecision = (precision: Precision, m: ModelSpec | undefined): Precision =>
+  m?.int8_gb === null ? "standard" : precision;
+
 export type ContentType = "code" | "documents" | "both";
 
 /** What the index is for decides file types, ignored folders and model. */
@@ -97,12 +120,14 @@ export function applyContentType(
     type === "code"
       ? (settings?.active_embed_model ?? DEFAULT_INDEX.embed_model)
       : (settings?.document_embed_model ?? "BAAI/bge-m3");
-  const max = models.find((m) => m.id === embed_model)?.max_chunk_chars ?? Infinity;
+  const model = models.find((m) => m.id === embed_model);
+  const max = model?.max_chunk_chars ?? Infinity;
   const chunk_size = Math.min(DEFAULT_INDEX.chunk_size, max);
   const files = type === "documents" ? FILE_PRESETS.find((p) => p.name === "Documents")! : forContent(ALL_CODE, type);
   return {
     ...ix,
     embed_model,
+    precision: withPrecision(ix.precision, model),
     chunk_size,
     chunk_overlap: Math.min(DEFAULT_INDEX.chunk_overlap, Math.floor(chunk_size / 10)),
     allowed_extensions: files.allowed_extensions,

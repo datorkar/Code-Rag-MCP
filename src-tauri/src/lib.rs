@@ -138,6 +138,8 @@ struct FinishedEvent {
     ok: bool,
     cancelled: bool,
     message: String,
+    /// Shown even though the build succeeded.
+    warning: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -167,6 +169,19 @@ fn list_indexes(state: State<'_, AppState>) -> CmdResult<Vec<IndexInfo>> {
 #[tauri::command]
 fn list_models() -> Vec<ModelSpec> {
     embedder::supported_models()
+}
+
+/// What the model lists need to show the precision used on this PC.
+#[derive(Serialize)]
+struct DeviceSummary {
+    gpu: bool,
+    fp16_override: Option<bool>,
+}
+
+#[tauri::command]
+async fn device_summary() -> DeviceSummary {
+    rag_core::runtime::ready().await;
+    DeviceSummary { gpu: rag_core::runtime::gpu_available(), fp16_override: rag_core::config::fp16_override() }
 }
 
 #[tauri::command]
@@ -306,6 +321,7 @@ fn start_index(
         .await;
         let ev = match res {
             Ok(r) => FinishedEvent {
+                warning: r.model.as_ref().and_then(|m| m.warning.clone()),
                 index_id: index_id.clone(),
                 ok: true,
                 cancelled: false,
@@ -331,6 +347,7 @@ fn start_index(
                 ),
             },
             Err(e) => FinishedEvent {
+                warning: None,
                 index_id: index_id.clone(),
                 ok: false,
                 cancelled: e.is::<Cancelled>(),
@@ -1013,6 +1030,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             list_indexes,
             list_models,
+            device_summary,
             list_rerankers,
             get_settings,
             save_settings,

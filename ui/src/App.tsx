@@ -3,7 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { ask } from "@tauri-apps/plugin-dialog";
 import { api } from "./api";
 import { newIndexConfig } from "./presets";
-import type { FinishedEvent, GlobalSettings, IndexConfig, IndexInfo, ModelSpec, Progress, UpdateInfo } from "./types";
+import type { DeviceSummary, FinishedEvent, GlobalSettings, IndexConfig, IndexInfo, ModelSpec, Progress, UpdateInfo } from "./types";
 import { IndexCard } from "./components/IndexCard";
 import { IndexModal } from "./components/IndexModal";
 import { ProgressDrawer } from "./components/ProgressDrawer";
@@ -21,6 +21,7 @@ type Editing = { ix: IndexConfig; isNew: boolean } | null;
 export default function App() {
   const [indexes, setIndexes] = useState<IndexInfo[]>([]);
   const [models, setModels] = useState<ModelSpec[]>([]);
+  const [device, setDevice] = useState<DeviceSummary | null>(null);
   const [settings, setSettings] = useState<GlobalSettings | null>(null);
   const [jobs, setJobs] = useState<Record<string, Progress>>({});
   const [finished, setFinished] = useState<Record<string, FinishedEvent>>({});
@@ -53,6 +54,8 @@ export default function App() {
   useEffect(() => {
     refresh();
     api.listModels().then(setModels).catch((e) => setError(String(e)));
+    // Can take seconds (GPU providers); the lists show plain sizes until then.
+    api.deviceSummary().then(setDevice).catch(() => {});
     api
       .getSettings()
       .then((s) => {
@@ -116,6 +119,7 @@ export default function App() {
           download_done: 0,
           download_total: 0,
           message: null,
+          model: null,
         },
       }));
       setDrawerOpen(true);
@@ -272,6 +276,7 @@ export default function App() {
           initial={editing.ix}
           isNew={editing.isNew}
           models={models}
+          device={device}
           settings={settings}
           onClose={() => setEditing(null)}
           onSave={saveIndex}
@@ -296,6 +301,7 @@ export default function App() {
         <SettingsModal
           initial={settings}
           models={models}
+          device={device}
           onUpdateFound={setUpdate}
           onRunSetup={() => {
             setShowSetup(true);
@@ -312,6 +318,7 @@ export default function App() {
         <SetupWizard
           settings={settings}
           models={models}
+          device={device}
           onFinish={async (s, addIndex) => {
             const saved = await api.saveSettings(s);
             setSettings(saved);

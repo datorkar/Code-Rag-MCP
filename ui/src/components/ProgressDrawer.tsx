@@ -32,6 +32,14 @@ function Bar({ value, total, color = "bg-indigo-500" }: { value: number; total: 
   );
 }
 
+function Warning({ text }: { text: string }) {
+  return (
+    <div role="alert" className="mt-1 rounded border border-amber-600/40 bg-amber-500/10 px-2 py-1 break-words text-amber-300">
+      ⚠ {text}
+    </div>
+  );
+}
+
 interface Props {
   jobs: Record<string, Progress>;
   finished: Record<string, FinishedEvent>;
@@ -141,6 +149,15 @@ export function ProgressDrawer({ jobs, finished, indexes, open, onToggle, onCanc
                         <Bar value={p.index_step} total={p.index_steps} color="bg-emerald-500" />
                       </div>
                     )}
+                    {p.model && (
+                      <div>
+                        <span className="font-mono text-zinc-300">
+                          {p.model.name} · {p.model.variant.toUpperCase()} · {p.model.device}
+                        </span>
+                        {p.model.sessions > 1 && ` · ${p.model.sessions} copies`}
+                      </div>
+                    )}
+                    {p.model?.warning && <Warning text={p.model.warning} />}
                     {p.message && <div className="truncate text-zinc-500">{p.message}</div>}
                   </div>
                 </div>
@@ -161,6 +178,7 @@ export function ProgressDrawer({ jobs, finished, indexes, open, onToggle, onCanc
                   <span className="font-medium">{name(id)}</span> —{" "}
                   {f.ok ? "indexed" : f.cancelled ? "cancelled (progress kept)" : "failed"}:{" "}
                   <span className="opacity-80">{f.message}</span>
+                  {f.warning && <Warning text={f.warning} />}
                 </div>
                 <button className="text-zinc-500 hover:text-zinc-200" onClick={() => onDismiss(id)} aria-label="Dismiss">
                   ×

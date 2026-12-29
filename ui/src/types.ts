@@ -43,9 +43,28 @@ export interface ModelSpec {
   max_context: number;
   max_chunk_chars: number;
   description: string;
+  /** FP32 size. */
   size_gb: number;
+  /** Null when the model has no such version. */
+  fp16_gb: number | null;
+  int8_gb: number | null;
   recommended: boolean;
   multilingual: boolean;
+}
+
+/** Decides the precision models run in on this PC. */
+export interface DeviceSummary {
+  gpu: boolean;
+  /** From the environment variable ALL_INDEX_FP16. */
+  fp16_override: boolean | null;
+}
+
+export interface RunningModel {
+  name: string;
+  variant: "fp32" | "fp16" | "int8";
+  device: string;
+  sessions: number;
+  warning: string | null;
 }
 
 /** A saved choice of file types and folders. */
@@ -147,6 +166,7 @@ export interface Progress {
   download_done: number;
   download_total: number;
   message: string | null;
+  model: RunningModel | null;
 }
 
 export interface SearchHit {
@@ -178,6 +198,7 @@ export interface FinishedEvent {
   ok: boolean;
   cancelled: boolean;
   message: string;
+  warning: string | null;
 }
 
 export interface AgentInfo {

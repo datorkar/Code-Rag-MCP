@@ -2,12 +2,17 @@
 
 What changed for users in each version. The section of a version becomes its GitHub release notes, so every version needs one.
 
-## 0.4.1 - 2026-12-29
+## 0.4.2 - 2026-12-30
+
+### New
+- **See which precision a model runs in:** the model lists show the version used on your PC and its real download size, for example *FP16 1.13 GB*. INT8 can't be chosen for models without it.
+- While indexing, the app shows what is running, for example *bge-m3 · FP16 · GPU*, and warns if a model had to fall back to a slower version.
 
 ### Fixed
 - **Indexing with bge-m3 could fill the video memory and freeze or crash the PC**, even with 16 GB. Batches and the number of model copies now depend on your GPU's memory and the model, and text with unusually many tokens (tables, number lists, generated code) is split into smaller batches.
 - All-Index aims to use at most 65% of the GPU's memory while indexing.
 - **Half the GPU memory for more models:** bge-m3, the multilingual-e5 models, nomic-embed-text-v1, jina-v2-base-en, all-MiniLM-L6 and both bge rerankers now run in FP16 on the GPU. Results are the same and existing indexes stay valid. The next build downloads the smaller file once (1.1 GB for bge-m3).
+- Building an index with the CLIP text model no longer crashes.
 - **INT8 had no effect** for bge-m3, multilingual-e5, jina-v2-base-en, all-MiniLM-L6 and embeddinggemma. It works now; INT8 indexes with these models ask for a rebuild and stay searchable until then.
 
 ## 0.4.0 - 2026-12-28

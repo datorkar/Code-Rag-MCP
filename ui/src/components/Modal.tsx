@@ -136,11 +136,14 @@ export function Choice<T extends string>({
   label,
   value,
   options,
+  disabled = [],
   onChange,
 }: {
   label: string;
   value: T;
   options: readonly (readonly [T, string])[];
+  /** Options that can't be chosen. */
+  disabled?: readonly T[];
   onChange: (v: T) => void;
 }) {
   return (
@@ -152,6 +155,7 @@ export function Choice<T extends string>({
             key={v}
             type="button"
             aria-pressed={value === v}
+            disabled={disabled.includes(v)}
             className={`btn flex-1 justify-center ${value === v ? "bg-indigo-600 text-white" : "bg-zinc-800 text-zinc-300 hover:bg-zinc-700"}`}
             onClick={() => onChange(v)}
           >

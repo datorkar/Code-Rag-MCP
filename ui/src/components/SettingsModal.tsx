@@ -1,11 +1,13 @@
 import { useEffect, useState } from "react";
 import { api } from "../api";
-import type { ExecutionProvider, GlobalSettings, ModelSpec, UpdateInfo } from "../types";
+import { modelLabel } from "../presets";
+import type { DeviceSummary, ExecutionProvider, GlobalSettings, ModelSpec, UpdateInfo } from "../types";
 import { Choice, Field, Modal } from "./Modal";
 
 export function SettingsModal({
   initial,
   models,
+  device,
   onClose,
   onSave,
   onUpdateFound,
@@ -13,6 +15,7 @@ export function SettingsModal({
 }: {
   initial: GlobalSettings;
   models: ModelSpec[];
+  device: DeviceSummary | null;
   onClose: () => void;
   onSave: (s: GlobalSettings) => Promise<void>;
   onUpdateFound: (u: UpdateInfo) => void;
@@ -80,7 +83,7 @@ export function SettingsModal({
               <select id={id} className="input" value={s[key]} onChange={(e) => setS({ ...s, [key]: e.target.value })}>
                 {models.map((m) => (
                   <option key={m.id} value={m.id}>
-                    {m.id} [{m.dim}d · {m.max_context} ctx · {m.size_gb.toFixed(2)} GB{m.multilingual ? " · multilingual" : ""}]
+                    {modelLabel(m, "standard", { ...s, device })}
                   </option>
                 ))}
               </select>
@@ -164,7 +167,7 @@ export function SettingsModal({
             Force FP32 (troubleshooting)
           </label>
           <p className="mt-1 text-xs text-zinc-500">
-            By default models run in FP16 on GPU (same results, faster) and FP32 on CPU. Tick this only if your GPU is
+            By default models that support it run in FP16 on GPU (same results, faster), the others and the CPU use FP32. Tick this only if your GPU is
             slow at FP16 (e.g. GTX 10-series) or shows errors. Env override:{" "}
             <code className="font-mono">ALL_INDEX_FP16=0|1</code>.
           </p>

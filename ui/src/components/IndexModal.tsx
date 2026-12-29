@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { api } from "../api";
-import type { FilePreset, GlobalSettings, IndexConfig, IndexPreview, ModelSpec } from "../types";
-import { applyContentType, type ContentType, fmtBytes, fmtCooldown, hasHtml, slugify } from "../presets";
+import type { DeviceSummary, FilePreset, GlobalSettings, IndexConfig, IndexPreview, ModelSpec } from "../types";
+import { applyContentType, type ContentType, fmtBytes, fmtCooldown, hasHtml, modelLabel, modelVersion, slugify, withPrecision } from "../presets";
 import { ChipInput } from "./ChipInput";
 import { Choice, Field, Modal } from "./Modal";
 import { PresetBar } from "./PresetBar";
@@ -11,13 +11,14 @@ interface Props {
   initial: IndexConfig;
   isNew: boolean;
   models: ModelSpec[];
+  device: DeviceSummary | null;
   settings: GlobalSettings | null;
   onClose: () => void;
   onSave: (ix: IndexConfig, rebuild: boolean) => Promise<void>;
   onSavePresets: (presets: FilePreset[]) => Promise<void>;
 }
 
-export function IndexModal({ initial, isNew, models, settings, onClose, onSave, onSavePresets }: Props) {
+export function IndexModal({ initial, isNew, models, device, settings, onClose, onSave, onSavePresets }: Props) {
   const [ix, setIx] = useState<IndexConfig>(initial);
   const [type, setType] = useState<ContentType>("code");
   const [idTouched, setIdTouched] = useState(!isNew);
@@ -34,6 +35,12 @@ export function IndexModal({ initial, isNew, models, settings, onClose, onSave, 
       ix.chunk_overlap !== initial.chunk_overlap ||
       (ix.precision === "int8") !== (initial.precision === "int8"));
   const model = useMemo(() => models.find((m) => m.id === ix.embed_model), [models, ix.embed_model]);
+  const use = {
+    device,
+    execution_provider: settings?.execution_provider ?? "auto",
+    force_fp32: settings?.force_fp32 ?? false,
+  } as const;
+  const version = model && modelVersion(model, ix.precision, use);
 
   const pickFolder = async () => {
     const dir = await open({ directory: true, multiple: false, defaultPath: ix.root_path || undefined });
@@ -196,7 +203,7 @@ export function IndexModal({ initial, isNew, models, settings, onClose, onSave, 
                   setIx((p) => {
                     const size = m ? Math.min(p.chunk_size, m.max_chunk_chars) : p.chunk_size;
                     const overlap = p.chunk_overlap >= size ? Math.floor(size / 10) : p.chunk_overlap;
-                    return { ...p, embed_model: e.target.value, chunk_size: size, chunk_overlap: overlap };
+                    return { ...p, embed_model: e.target.value, precision: withPrecision(p.precision, m), chunk_size: size, chunk_overlap: overlap };
                   });
                 }}
               >
@@ -206,7 +213,7 @@ export function IndexModal({ initial, isNew, models, settings, onClose, onSave, 
                     .filter((m) => m.recommended)
                     .map((m) => (
                       <option key={m.id} value={m.id}>
-                        {m.id} [{m.dim}d · {m.max_context} ctx · {m.size_gb.toFixed(2)} GB{m.multilingual ? " · multilingual" : ""}]
+                        {modelLabel(m, ix.precision, use)}
                       </option>
                     ))}
                 </optgroup>
@@ -215,14 +222,26 @@ export function IndexModal({ initial, isNew, models, settings, onClose, onSave, 
                     .filter((m) => !m.recommended)
                     .map((m) => (
                       <option key={m.id} value={m.id}>
-                        {m.id} [{m.dim}d · {m.max_context} ctx · {m.size_gb.toFixed(2)} GB{m.multilingual ? " · multilingual" : ""}]
+                        {modelLabel(m, ix.precision, use)}
                       </option>
                     ))}
                 </optgroup>
               </select>
             )}
           </Field>
-          {model && <p className="mt-1 text-xs text-zinc-500">{model.description}</p>}
+          {model && (
+            <p className="mt-1 text-xs text-zinc-500">
+              {model.description}
+              {version && (
+                <>
+                  <br />
+                  On this PC: {version.name}
+                  {version.gpu !== undefined && (version.gpu ? " on your GPU" : " on the CPU")} · {version.gb.toFixed(2)} GB
+                  {version.gpu && model.fp16_gb === null && ". It has no FP16 version, so it needs twice the GPU memory of similar models."}
+                </>
+              )}
+            </p>
+          )}
           {rebuildNeeded && (
             <p className="mt-2 rounded border border-amber-600/40 bg-amber-500/10 px-2.5 py-1.5 text-xs text-amber-300">
               Changing the model, precision or chunking invalidates all {initial.chunk_count.toLocaleString()} stored
@@ -311,12 +330,15 @@ export function IndexModal({ initial, isNew, models, settings, onClose, onSave, 
                     ["int8", "INT8 (fast CPU)"],
                   ] as const
                 }
+                disabled={model?.int8_gb === null ? ["int8"] : []}
                 onChange={(v) => set("precision", v)}
               />
               <p className="mt-1 text-xs text-zinc-500">
-                {ix.precision === "int8"
+                {model?.int8_gb === null
+                  ? "This model has no INT8 version; it runs in full precision."
+                  : ix.precision === "int8"
                   ? "Quantized model: ~1.4x faster on CPU, but ~10% of top results differ from full precision. Best for big read-only indexes on CPU. Switching to/from INT8 rebuilds the index."
-                  : "Full quality: FP16 on GPU (identical results, faster) and FP32 on CPU, chosen automatically."}
+                  : "Full quality: FP16 on GPU if the model has it (same results, faster), otherwise FP32. Chosen automatically."}
               </p>
             </div>
             <Field label={`Chunk size (chars)${model ? ` · max ${model.max_chunk_chars.toLocaleString()}` : ""}`}>

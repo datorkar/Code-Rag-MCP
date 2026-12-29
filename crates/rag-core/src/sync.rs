@@ -62,6 +62,8 @@ pub struct Progress {
     pub download_done: u64,
     pub download_total: u64,
     pub message: Option<String>,
+    /// Known once the model is loaded.
+    pub model: Option<embedder::RunningModel>,
 }
 
 pub type ProgressFn = Arc<dyn Fn(&Progress) + Send + Sync>;
@@ -140,6 +142,8 @@ pub struct SyncReport {
     pub total_chunks: usize,
     pub duration_secs: f64,
     pub timings: PhaseTimings,
+    /// `None` when nothing had to be embedded.
+    pub model: Option<embedder::RunningModel>,
 }
 
 struct Reporter {
@@ -739,6 +743,10 @@ async fn sync_inner(
             // token budget only keeps batches at a sensible size.
             let limit = {
                 let e = workers[0].lock().unwrap();
+                let running =
+                    embedder::RunningModel::new(&e, cfg.model_variant(&app), app.execution_provider, workers.len());
+                rep.p.model = Some(running.clone());
+                report.model = Some(running);
                 let limit = match vram {
                     Some(v) => crate::batching::gpu_batch_limit(v, e.weight_bytes(), workers.len()),
                     None => SYSTEM_BATCH_BYTES,

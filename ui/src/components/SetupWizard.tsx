@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { api } from "../api";
-import type { ConnectInfo, GlobalSettings, GpuStatus, HardwareSummary, ModelSpec, WinmlProgress } from "../types";
+import { modelVersion } from "../presets";
+import type { ConnectInfo, DeviceSummary, GlobalSettings, GpuStatus, HardwareSummary, ModelSpec, WinmlProgress } from "../types";
 import { AgentList } from "./AgentList";
 import { Field } from "./Modal";
 
@@ -22,10 +23,12 @@ type Choice = Pick<GlobalSettings, "active_embed_model" | "document_embed_model"
 export function SetupWizard({
   settings,
   models,
+  device,
   onFinish,
 }: {
   settings: GlobalSettings;
   models: ModelSpec[];
+  device: DeviceSummary | null;
   /** Saves the settings; `addIndex` opens "Add index" afterwards. */
   onFinish: (s: GlobalSettings, addIndex: boolean) => Promise<void>;
 }) {
@@ -38,6 +41,11 @@ export function SetupWizard({
   const [agents, setAgents] = useState<ConnectInfo | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const size = (m: ModelSpec) => {
+    const v = modelVersion(m, choice?.default_precision ?? "standard", { ...settings, device });
+    return v ? `${v.name} ${v.gb.toFixed(2)} GB` : `${m.size_gb.toFixed(2)} GB`;
+  };
 
   const refreshGpu = () => api.gpuStatus().then(setGpu).catch((e) => setError(String(e)));
 
@@ -246,7 +254,7 @@ export function SetupWizard({
                             {m.id === recommended && <span className="ml-2 text-xs text-indigo-300">recommended</span>}
                           </div>
                           <div className="text-xs text-zinc-500">
-                            {MODEL_NOTES[m.id] ?? m.description} · {m.size_gb.toFixed(2)} GB · {m.max_context} tokens
+                            {MODEL_NOTES[m.id] ?? m.description} · {size(m)} · {m.max_context} tokens
                           </div>
                         </div>
                       </label>

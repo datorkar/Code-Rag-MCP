@@ -265,6 +265,17 @@ pub fn gpu_available() -> bool {
     }
 }
 
+/// Where sessions for this setting are placed. (ONNX Runtime may still run
+/// single operations on the CPU.)
+pub fn planned_device(ep: ExecutionProvider) -> &'static str {
+    match ep {
+        ExecutionProvider::Cpu => "CPU",
+        ExecutionProvider::Npu if cfg!(feature = "winml") => "NPU",
+        _ if gpu_available() => "GPU",
+        _ => "CPU",
+    }
+}
+
 /// True when every GPU found is an integrated one (Intel iGPU / AMD APU). These
 /// share RAM with the system and drive the display, so heavy batches freeze
 /// the desktop. Only Windows ML builds can tell.
