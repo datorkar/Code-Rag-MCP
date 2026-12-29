@@ -126,6 +126,20 @@ pub fn detect() -> Hardware {
     }
 }
 
+/// Video memory of the (smallest) discrete GPU in bytes, `None` if unknown.
+/// Which of several GPUs a session gets is up to ONNX Runtime.
+pub fn discrete_vram() -> Option<u64> {
+    static VRAM: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *VRAM.get_or_init(|| min_discrete_vram(&gpus()))
+}
+
+fn min_discrete_vram(gpus: &[Gpu]) -> Option<u64> {
+    gpus.iter()
+        .filter(|g| !g.integrated && g.vram_gb > 0.0)
+        .map(|g| (g.vram_gb as f64 * (1u64 << 30) as f64) as u64)
+        .min()
+}
+
 /// `Some(true)` when every display adapter is an integrated GPU, `None` when
 /// no adapter could be read. Detected once per process.
 pub fn integrated_only() -> Option<bool> {
@@ -227,6 +241,13 @@ mod tests {
                 .map(|(n, v)| Gpu { name: n.to_string(), vram_gb: *v, integrated: is_integrated(n, *v) })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn vram_of_the_discrete_gpu() {
+        let h = hw(&[("Intel(R) UHD Graphics", 0.1), ("NVIDIA GeForce RTX 4080", 16.0)]);
+        assert_eq!(min_discrete_vram(&h.gpus), Some(16 << 30));
+        assert_eq!(min_discrete_vram(&hw(&[("Intel(R) UHD Graphics", 0.1)]).gpus), None);
     }
 
     #[test]

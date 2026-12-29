@@ -126,8 +126,8 @@ export function SettingsModal({
             </label>
           </div>
           <p className="mt-1 text-xs text-zinc-500">
-            0 = auto (65,536 tokens on a discrete GPU, 8,192 otherwise, no chunk cap). Batches shrink automatically if the GPU runs out of
-            memory.
+            0 = auto (up to 65,536 tokens on a discrete GPU, 8,192 otherwise, no chunk cap). Batches are always kept small enough for your
+            GPU&apos;s memory and the model.
           </p>
         </div>
         <div>

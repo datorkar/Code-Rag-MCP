@@ -2,6 +2,12 @@
 
 What changed for users in each version. The section of a version becomes its GitHub release notes, so every version needs one.
 
+## 0.4.1 - Unreleased
+
+### Fixed
+- **Indexing with bge-m3 could fill the video memory and freeze or crash the PC**, even with 16 GB. Batches and the number of model copies now depend on your GPU's memory and the model, and text with unusually many tokens (tables, number lists, generated code) is split into smaller batches.
+- bge-m3 runs in FP16 on the GPU, like most other models: half the memory. The next build with it downloads 1.1 GB once; existing indexes stay valid.
+
 ## 0.4.0 - 2026-12-28
 
 **Local Code RAG is now All-Index**: it indexes documents as well as code.

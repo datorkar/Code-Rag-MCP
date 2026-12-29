@@ -5,10 +5,10 @@
 
 use std::ops::Range;
 
-/// Rough token estimate for code (~3 chars/token), capped at the model's max length.
 /// Concurrent embedding sessions on GPU (overlap CPU tokenization with GPU work).
 pub const GPU_WORKERS: usize = 2;
 
+/// Rough token estimate for code (~3 chars/token), capped at the model's max length.
 pub fn est_tokens(chars: usize, max_len: usize) -> usize {
     (chars / 3 + 8).min(max_len).max(1)
 }
@@ -54,9 +54,110 @@ pub fn plan_batches(tokens: &[usize], budget: usize, max_batch: usize) -> Vec<Ra
 pub const GPU_TOKEN_BUDGET: usize = 65_536;
 pub const CPU_TOKEN_BUDGET: usize = 8_192;
 
+/// Working memory of one batch at its peak (`bytes`: 4 for FP32, 2 for FP16),
+/// without the model weights. Fitted to measurements of bge-m3 and
+/// jina-code: two attention matrices are alive at once in long batches, the
+/// feed-forward layer decides in short ones.
+pub fn batch_bytes(n: usize, len: usize, dim: usize, bytes: usize) -> u64 {
+    let heads = (dim / 64).max(12);
+    let per_token = (2 * heads * len + 8 * dim).max(19 * dim);
+    (n * len * bytes) as u64 * per_token as u64
+}
+
+/// Share of the video memory All-Index may fill; the rest is for the desktop
+/// and other programs. Windows does not report an overfull GPU: it moves
+/// memory to RAM until the whole PC stalls.
+const VRAM_SHARE: f64 = 0.6;
+/// GPU allocators round sizes up and keep freed blocks of earlier batch shapes.
+const ALLOCATOR_FACTOR: u64 = 4;
+/// Below this much per batch, one session is better than two.
+const MIN_SHARED_BATCH: u64 = 600 << 20;
+const MIN_BATCH: u64 = 128 << 20;
+/// Assumed when the video memory can't be read.
+pub const UNKNOWN_VRAM: u64 = 8 << 30;
+
+/// Working memory for each batch when `sessions` copies of a model with
+/// `weights` bytes share a GPU.
+pub fn gpu_batch_limit(vram: u64, weights: u64, sessions: usize) -> u64 {
+    let n = sessions.max(1) as u64;
+    let usable = (vram as f64 * VRAM_SHARE) as u64;
+    (usable.saturating_sub(weights * n) / n / ALLOCATOR_FACTOR).max(MIN_BATCH)
+}
+
+/// How many copies of the model fit next to useful batches.
+pub fn gpu_sessions(vram: u64, weights: u64) -> usize {
+    if gpu_batch_limit(vram, weights, GPU_WORKERS) >= MIN_SHARED_BATCH { GPU_WORKERS } else { 1 }
+}
+
+/// Group texts by their real token counts so that each group stays within
+/// `limit` bytes. Returns indices into `tokens`, longest first.
+pub fn fit_batches(tokens: &[usize], limit: u64, cost: impl Fn(usize, usize) -> u64) -> Vec<Vec<usize>> {
+    let mut order: Vec<usize> = (0..tokens.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(tokens[i]));
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    for i in order {
+        match out.last_mut() {
+            Some(g) if cost(g.len() + 1, tokens[g[0]]) <= limit => g.push(i),
+            _ => out.push(vec![i]),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const GB: u64 = 1 << 30;
+
+    /// Peaks measured with ONNX Runtime (FP32, no arena), in MB.
+    #[test]
+    fn batch_memory_covers_the_measurements() {
+        for (dim, n, len, mb) in [
+            (1024, 4, 674, 255),
+            (1024, 8, 674, 508),
+            (1024, 4, 1348, 978),
+            (1024, 16, 256, 218),
+            (1024, 64, 128, 436),
+            (768, 8, 674, 420),
+            (768, 4, 1348, 813),
+            (768, 64, 128, 477),
+        ] {
+            let est = batch_bytes(n, len, dim, 4) / 1_000_000;
+            assert!(est >= mb && est < mb * 3 / 2, "dim {dim}, {n}x{len}: {est} MB, measured {mb} MB");
+        }
+    }
+
+    #[test]
+    fn models_and_batches_fit_the_gpu() {
+        for vram in [4, 6, 8, 12, 16, 24] {
+            // bge-m3 FP16 and FP32, jina-code FP16
+            for weights in [GB * 113 / 100, GB * 227 / 100, GB / 3] {
+                let n = gpu_sessions(vram * GB, weights);
+                let limit = gpu_batch_limit(vram * GB, weights, n);
+                let worst = (weights + limit * ALLOCATOR_FACTOR) * n as u64;
+                assert!(worst <= vram * GB * 3 / 4, "{vram} GB, weights {weights}: {worst}");
+            }
+        }
+        assert_eq!(gpu_sessions(16 * GB, GB * 113 / 100), 2);
+        assert_eq!(gpu_sessions(8 * GB, GB * 113 / 100), 1);
+    }
+
+    #[test]
+    fn dense_text_is_split_by_real_tokens() {
+        let cost = |n, len| batch_bytes(n, len, 1024, 2);
+        // Tables have twice the tokens of code with the same length.
+        let tokens: Vec<usize> = (0..36).map(|i| if i % 2 == 0 { 1400 } else { 600 }).collect();
+        let limit = 900 << 20;
+        let groups = fit_batches(&tokens, limit, cost);
+        assert!(groups.iter().all(|g| cost(g.len(), tokens[g[0]]) <= limit));
+        let mut all: Vec<usize> = groups.concat();
+        all.sort();
+        assert_eq!(all, (0..36).collect::<Vec<_>>());
+        // Too long for the limit: still embedded, alone.
+        assert_eq!(fit_batches(&[8192, 8192], 1, cost).len(), 2);
+        assert!(fit_batches(&[], limit, cost).is_empty());
+    }
 
     #[test]
     fn short_chunks_get_big_batches_long_ones_small() {

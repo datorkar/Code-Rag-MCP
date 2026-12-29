@@ -245,6 +245,15 @@ pub async fn sync_index(paths: &Paths, index_id: &str, opts: SyncOptions) -> Res
     result
 }
 
+/// How many copies of the model to load.
+#[derive(Clone, Copy)]
+enum Sessions {
+    Fixed(usize),
+    /// As many as this much video memory allows, which depends on the variant
+    /// that could be loaded.
+    Fit(u64),
+}
+
 /// The embedding model, downloaded and loaded in the background while files are
 /// scanned and chunked. Dropping it stops the work at the next step.
 struct ModelLoad {
@@ -259,7 +268,7 @@ enum LoadStage {
 }
 
 impl ModelLoad {
-    fn start(paths: &Paths, cfg: &IndexConfig, app: &AppConfig, max_len: usize, workers: usize, cancel: Arc<AtomicBool>) -> Self {
+    fn start(paths: &Paths, cfg: &IndexConfig, app: &AppConfig, max_len: usize, want: Sessions, cancel: Arc<AtomicBool>) -> Self {
         let (tx, stage) = tokio::sync::watch::channel(LoadStage::Loading);
         let (model, variant, dir) = (cfg.embed_model.clone(), cfg.model_variant(app), paths.models_dir());
         let (ep, threads) = (app.execution_provider, app.intra_threads());
@@ -270,8 +279,21 @@ impl ModelLoad {
             .await?;
             tx.send_replace(LoadStage::Loading);
             let t = Instant::now();
-            let mut sessions = Vec::with_capacity(workers);
-            for w in 0..workers {
+            let mut sessions: Vec<embedder::SharedEmbedder> = Vec::new();
+            loop {
+                let w = sessions.len();
+                let workers = match (want, sessions.first()) {
+                    (Sessions::Fixed(n), _) => n.max(1),
+                    (Sessions::Fit(_), None) => 1,
+                    (Sessions::Fit(vram), Some(e)) => {
+                        // Not held for long: only a search could be using it.
+                        let weights = e.lock().unwrap_or_else(|e| e.into_inner()).weight_bytes();
+                        crate::batching::gpu_sessions(vram, weights)
+                    }
+                };
+                if w >= workers {
+                    break;
+                }
                 check(&cancel)?;
                 let (model, dir) = (model.clone(), dir.clone());
                 sessions.push(
@@ -279,7 +301,7 @@ impl ModelLoad {
                         .await??,
                 );
             }
-            tracing::info!("{model} ready in {:.1}s ({workers} session(s))", t.elapsed().as_secs_f64());
+            tracing::info!("{model} ready in {:.1}s ({} session(s))", t.elapsed().as_secs_f64(), sessions.len());
             Ok(sessions)
         });
         Self { task, stage }
@@ -365,12 +387,15 @@ async fn sync_inner(
     let max_len = embedder::max_length_for_chunk_size(chunk_size, spec.multilingual);
     let gpu = !matches!(app.execution_provider, crate::ExecutionProvider::Cpu) && crate::runtime::gpu_available();
     let low = app.low_impact();
-    let n_workers = match app.embed_workers {
-        0 if gpu && !low => crate::batching::GPU_WORKERS,
-        0 => 1,
-        n => n.min(8),
+    // Batches are sized to this; `None` = the CPU or an integrated GPU does the work.
+    let vram = (gpu && !crate::runtime::integrated_gpu_only())
+        .then(|| crate::hardware::discrete_vram().unwrap_or(crate::batching::UNKNOWN_VRAM));
+    let sessions = match (app.embed_workers, vram) {
+        (0, Some(v)) if !low => Sessions::Fit(v),
+        (0, _) => Sessions::Fixed(1),
+        (n, _) => Sessions::Fixed(n.min(8)),
     };
-    let load_model = || ModelLoad::start(paths, &cfg, &app, max_len, n_workers, cancel.clone());
+    let load_model = || ModelLoad::start(paths, &cfg, &app, max_len, sessions, cancel.clone());
     // A full build needs the model for sure (if the folder is there);
     // otherwise only once changed files are found.
     let mut model = (full && std::path::Path::new(&cfg.root_path).is_dir()).then(load_model);
@@ -710,19 +735,35 @@ async fn sync_inner(
             let (workers, waited) = load.wait(rep, &spec.id).await?;
             report.timings.load_model = waited;
 
+            // What a batch may use: video memory is the limit that matters, the
+            // token budget only keeps batches at a sensible size.
+            let limit = {
+                let e = workers[0].lock().unwrap();
+                let limit = match vram {
+                    Some(v) => crate::batching::gpu_batch_limit(v, e.weight_bytes(), workers.len()),
+                    None => SYSTEM_BATCH_BYTES,
+                };
+                tracing::info!(
+                    "[{index_id}] {:?} model, {} session(s), up to {} MB per batch{}",
+                    e.variant,
+                    workers.len(),
+                    limit >> 20,
+                    vram.map_or(String::new(), |v| format!(" ({:.1} GB video memory)", v as f64 / (1u64 << 30) as f64))
+                );
+                limit
+            };
             // The budget is the total across workers: each in-flight batch gets its share.
             let total_budget = match app.embed_token_budget {
                 0 if gpu && !low => crate::batching::GPU_TOKEN_BUDGET,
                 0 => crate::batching::CPU_TOKEN_BUDGET,
                 n => n,
             };
-            let budget = Arc::new(std::sync::atomic::AtomicUsize::new((total_budget / n_workers).max(512)));
+            let budget = Arc::new(std::sync::atomic::AtomicUsize::new((total_budget / workers.len()).max(512)));
             let reused_msg = (report.chunks_reused > 0).then(|| format!("{} chunks reused", report.chunks_reused));
             rep.phase(Phase::Embedding, reused_msg);
             rep.embed_start = Some(Instant::now());
 
-            // Up to `n_workers` batches in flight; each worker session is used by
-            // one batch at a time. Results are written as they complete.
+            // One batch in flight per session. Results are written as they complete.
             let mut inflight = futures::stream::FuturesUnordered::new();
             let mut free: Vec<usize> = (0..workers.len()).collect();
             let mut i = 0;
@@ -740,7 +781,7 @@ async fn sync_inner(
                     let texts: Vec<String> = ids.iter().map(|&k| chunks[k].embedding_input()).collect();
                     let (e, b) = (workers[w].clone(), budget.clone());
                     inflight.push(async move {
-                        let r = tokio::task::spawn_blocking(move || embed_split(&mut e.lock().unwrap(), &texts, &b)).await;
+                        let r = tokio::task::spawn_blocking(move || embed_fitting(&mut e.lock().unwrap(), &texts, limit, &b)).await;
                         (w, ids, tok, r)
                     });
                     i = end;
@@ -815,6 +856,32 @@ impl WriteBatch {
     fn is_empty(&self) -> bool {
         self.chunks.is_empty()
     }
+}
+
+/// Working memory per batch in system RAM (CPU, integrated GPU).
+const SYSTEM_BATCH_BYTES: u64 = 1 << 30;
+
+/// Embed texts in batches of at most `limit` bytes. The caller's batches rest on
+/// an estimate; numbers, tables and generated code have far more tokens.
+fn embed_fitting(
+    e: &mut embedder::Embedder,
+    texts: &[String],
+    limit: u64,
+    budget: &std::sync::atomic::AtomicUsize,
+) -> Result<Vec<Vec<f32>>> {
+    let tokens = e.count_tokens(texts)?;
+    let groups = crate::batching::fit_batches(&tokens, limit, |n, len| e.batch_bytes(n, len));
+    if groups.len() == 1 {
+        return embed_split(e, texts, budget);
+    }
+    let mut out = vec![Vec::new(); texts.len()];
+    for g in groups {
+        let part: Vec<String> = g.iter().map(|&i| texts[i].clone()).collect();
+        for (i, v) in g.into_iter().zip(embed_split(e, &part, budget)?) {
+            out[i] = v;
+        }
+    }
+    Ok(out)
 }
 
 /// Embed a batch; on failure (typically GPU out-of-memory) split it in half,

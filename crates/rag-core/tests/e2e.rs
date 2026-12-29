@@ -834,3 +834,37 @@ async fn documents_are_searchable() {
     let out = engine.search("docs", "auto exposure clamped in interiors", 3, false).await.unwrap();
     assert!(out.hits.iter().all(|h| h.path != "Lighting.pdf"));
 }
+
+/// The FP16 file of bge-m3 comes from another repo: same vectors, and real
+/// token counts for text the estimate gets wrong. Needs both files (3.4 GB).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn bge_m3_fp16_gives_the_same_vectors() {
+    use rag_core::config::{ExecutionProvider, ModelVariant};
+    use rag_core::embedder::{ensure_model, Embedder};
+    let cache = std::env::var("RAG_TEST_MODELS").map(std::path::PathBuf::from).unwrap_or_else(|_| std::env::temp_dir());
+    let texts: Vec<String> = [
+        "void UHealthComponent::ApplyDamage(float Amount) { Health = FMath::Max(0.f, Health - Amount); }".to_string(),
+        "Lumen is the dynamic global illumination and reflections system.".to_string(),
+        "Lumen は動的なグローバル イルミネーションとリフレクションのシステムです。".to_string(),
+        (0..330).map(|i| format!("0x{:02X}, ", i * 37 % 256)).collect(),
+    ]
+    .into();
+    let mut vecs = Vec::new();
+    for variant in [ModelVariant::Fp32, ModelVariant::Fp16] {
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        ensure_model("BAAI/bge-m3", variant, &cache, &cancel, &mut |_, _, _| {}).await.unwrap();
+        let mut e = Embedder::load_with("BAAI/bge-m3", ExecutionProvider::Cpu, &cache, 2048, variant, None).unwrap();
+        assert_eq!(e.variant, variant);
+        let tokens = e.count_tokens(&texts).unwrap();
+        println!("{variant:?}: tokens {tokens:?}, chars {:?}", texts.iter().map(|t| t.len()).collect::<Vec<_>>());
+        assert!(tokens[3] > texts[3].len() / 2, "tables have far more tokens than chars / 3");
+        assert!(tokens[1] < 40, "padding is not counted: {tokens:?}");
+        vecs.push(e.embed_documents(&texts, texts.len()).unwrap());
+    }
+    for (a, b) in vecs[0].iter().zip(&vecs[1]) {
+        let cos: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+        println!("cosine {cos}");
+        assert!(cos > 0.999, "{cos}");
+    }
+}

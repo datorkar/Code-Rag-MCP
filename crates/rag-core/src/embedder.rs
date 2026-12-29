@@ -232,6 +232,9 @@ pub fn model_spec(name: &str) -> Result<ModelSpec> {
     })
 }
 
+/// Room for the document prefix, which is added when embedding.
+const PREFIX_TOKENS: usize = 8;
+
 /// A loaded model. `embed` is CPU/GPU-bound and synchronous; call it from
 /// `spawn_blocking`.
 pub struct Embedder {
@@ -284,8 +287,12 @@ impl Embedder {
         if let Some(t) = threads {
             opts = opts.with_intra_threads(t);
         }
-        let variant_model = match variant.onnx_file() {
-            Some(file) => match load_variant_embedder(&model, file, ep, cache_dir, max_length, threads) {
+        // Loading for a search must not download the variant when the standard
+        // files are there; builds fetch it first ([`ensure_model`]).
+        let files = CachedFiles::of(&model, variant, cache_dir)?;
+        let source = if files.variant || !files.fp32 { variant_source(&model, &files.repo, variant) } else { None };
+        let variant_model = match source {
+            Some((repo, file)) => match load_variant_embedder(&model, (&repo, file), ep, cache_dir, max_length, threads) {
                 Ok(te) => {
                     tracing::info!("using {variant:?} variant of {}", spec.id);
                     Some(te)
@@ -305,6 +312,33 @@ impl Embedder {
         };
         let (query_prefix, doc_prefix) = prefixes(&model);
         Ok(Self { model: te, spec, variant: loaded, query_prefix, doc_prefix })
+    }
+
+    /// Memory for the weights of one copy of the model.
+    pub fn weight_bytes(&self) -> u64 {
+        let fp32 = self.spec.size_gb as f64 * 1e9;
+        (match self.variant {
+            ModelVariant::Fp32 => fp32,
+            ModelVariant::Fp16 => fp32 / 2.0,
+            ModelVariant::Int8 => fp32 / 4.0,
+        }) as u64
+    }
+
+    /// Peak working memory of a batch of `n` texts padded to `len` tokens.
+    pub fn batch_bytes(&self, n: usize, len: usize) -> u64 {
+        let bytes = if self.variant == ModelVariant::Fp16 { 2 } else { 4 };
+        crate::batching::batch_bytes(n, len, self.spec.dim, bytes)
+    }
+
+    /// Real token counts (truncated to the model's max length).
+    pub fn count_tokens(&self, texts: &[String]) -> Result<Vec<usize>> {
+        let enc = self
+            .model
+            .tokenizer
+            .encode_batch(texts.iter().map(|t| t.as_str()).collect::<Vec<_>>(), true)
+            .map_err(|e| anyhow!("tokenizing: {e}"))?;
+        // Padded to the longest text: only the mask tells the real length.
+        Ok(enc.iter().map(|e| e.get_attention_mask().iter().sum::<u32>() as usize + PREFIX_TOKENS).collect())
     }
 
     pub fn embed_documents(&mut self, texts: &[String], batch: usize) -> Result<Vec<Vec<f32>>> {
@@ -411,10 +445,54 @@ pub fn cached_worker(
     worker: usize,
 ) -> Result<SharedEmbedder> {
     touch();
-    let key = format!("{}|{ep:?}|{max_length}|{variant:?}|t{threads:?}|w{worker}", model_name.to_ascii_lowercase());
-    EMBEDDERS.get_or_load(key, || {
+    // A search may have loaded FP32 before the variant was downloaded: that
+    // session is replaced once the variant is there.
+    let on_disk = CachedFiles::of(&resolve_model(model_name)?, variant, cache_dir)?.variant;
+    let key = |on_disk: bool| {
+        format!(
+            "{}|{ep:?}|{max_length}|{variant:?}|{on_disk}|t{threads:?}|w{worker}",
+            model_name.to_ascii_lowercase()
+        )
+    };
+    if on_disk {
+        EMBEDDERS.map().remove(&key(false));
+    }
+    EMBEDDERS.get_or_load(key(on_disk), || {
         Ok(Arc::new(Mutex::new(Embedder::load_with(model_name, ep, cache_dir, max_length, variant, threads)?)))
     })
+}
+
+/// Repo and file of a variant (`None` = the standard files). BAAI/bge-m3 has no
+/// FP16 file; Xenova/bge-m3 has the same weights converted to FP16.
+fn variant_source(model: &EmbeddingModel, repo: &str, variant: ModelVariant) -> Option<(String, &'static str)> {
+    let file = variant.onnx_file()?;
+    let repo = match (model, variant) {
+        (EmbeddingModel::BGEM3, ModelVariant::Fp16) => "Xenova/bge-m3",
+        _ => repo,
+    };
+    Some((repo.to_string(), file))
+}
+
+/// Which files of a model are on disk.
+struct CachedFiles {
+    repo: String,
+    variant: bool,
+    fp32: bool,
+}
+
+impl CachedFiles {
+    fn of(model: &EmbeddingModel, variant: ModelVariant, cache_dir: &Path) -> Result<Self> {
+        let info = TextEmbedding::get_model_info(model)?;
+        let repo = info.model_code.clone();
+        let cached = |repo: &str, f: &str| download::cache(cache_dir).model(repo.to_string()).get(f).is_some();
+        let tokenizer = cached(&repo, "tokenizer.json");
+        Ok(Self {
+            variant: tokenizer && variant_source(model, &repo, variant).is_some_and(|(r, f)| cached(&r, f)),
+            // Some models keep their weights in a second file.
+            fp32: tokenizer && with_extra(&info.model_file, &info.additional_files).iter().all(|f| cached(&repo, f)),
+            repo,
+        })
+    }
 }
 
 /// Download the model file [`Embedder::load_with`] will use, if it is missing.
@@ -430,18 +508,14 @@ pub async fn ensure_model(
         let info = TextEmbedding::get_model_info(&model)?;
         (info.model_code.clone(), with_extra(&info.model_file, &info.additional_files))
     };
-    ensure_files(cache_dir, &repo, variant.onnx_file(), files, cancel, on_progress).await
+    ensure_files(cache_dir, &repo, variant_source(&model, &repo, variant), files, cancel, on_progress).await
 }
 
 /// Whether [`Embedder::load_with`] can load this model without a download.
 pub fn is_downloaded(model_name: &str, variant: ModelVariant, cache_dir: &Path) -> bool {
     let Ok(model) = resolve_model(model_name) else { return false };
-    let Ok(info) = TextEmbedding::get_model_info(&model) else { return false };
-    let repo = download::cache(cache_dir).model(info.model_code.clone());
-    // Some models keep their weights in a second file. Repos without the
-    // variant are loaded as FP32.
-    let fp32 = || with_extra(&info.model_file, &info.additional_files).iter().all(|f| repo.get(f).is_some());
-    repo.get("tokenizer.json").is_some() && (variant.onnx_file().is_some_and(|f| repo.get(f).is_some()) || fp32())
+    // Repos without the variant are loaded as FP32.
+    CachedFiles::of(&model, variant, cache_dir).is_ok_and(|f| f.variant || f.fp32)
 }
 
 /// [`ensure_model`] for the reranker, so the first search does not have to wait for it.
@@ -455,7 +529,7 @@ pub async fn ensure_reranker(
     let model = resolve_reranker(name)?;
     let info = TextRerank::get_model_info(&model);
     let files = with_extra(&info.model_file, &info.additional_files);
-    ensure_files(cache_dir, &info.model_code, fp16.then_some(FP16_FILE), files, cancel, on_progress).await
+    ensure_files(cache_dir, &info.model_code, fp16.then(|| (info.model_code.clone(), FP16_FILE)), files, cancel, on_progress).await
 }
 
 fn with_extra(file: &str, extra: &[String]) -> Vec<String> {
@@ -467,13 +541,13 @@ fn with_extra(file: &str, extra: &[String]) -> Vec<String> {
 async fn ensure_files(
     cache_dir: &Path,
     repo: &str,
-    variant: Option<&str>,
+    variant: Option<(String, &str)>,
     files: Vec<String>,
     cancel: &std::sync::atomic::AtomicBool,
     on_progress: OnDownload<'_>,
 ) -> Result<()> {
-    if let Some(v) = variant {
-        match download::fetch(cache_dir, repo, &[v.to_string()], cancel, &mut *on_progress).await {
+    if let Some((variant_repo, v)) = variant {
+        match download::fetch(cache_dir, &variant_repo, &[v.to_string()], cancel, &mut *on_progress).await {
             Err(e) if !e.is::<crate::Cancelled>() => tracing::warn!("{e:#}; using FP32"),
             r => return r,
         }
@@ -621,16 +695,16 @@ const FP16_FILE: &str = "onnx/model_fp16.onnx";
 
 fn load_variant_embedder(
     model: &EmbeddingModel,
-    file: &str,
+    (repo, file): (&str, &str),
     ep: ExecutionProvider,
     cache_dir: &Path,
     max_length: usize,
     threads: Option<usize>,
 ) -> Result<TextEmbedding> {
-    let info = TextEmbedding::get_model_info(model)?;
-    let repo = info.model_code.clone();
-    let onnx = std::fs::read(hf_file(cache_dir, &repo, file)?)?;
-    let mut user = fastembed::UserDefinedEmbeddingModel::new(onnx, tokenizer_files(cache_dir, &repo)?);
+    let onnx = std::fs::read(hf_file(cache_dir, repo, file)?)?;
+    // The tokenizer always comes from the model's own repo.
+    let code = &TextEmbedding::get_model_info(model)?.model_code;
+    let mut user = fastembed::UserDefinedEmbeddingModel::new(onnx, tokenizer_files(cache_dir, code)?);
     if let Some(p) = TextEmbedding::get_default_pooling_method(model) {
         user = user.with_pooling(p);
     }
