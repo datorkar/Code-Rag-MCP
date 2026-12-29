@@ -835,14 +835,16 @@ async fn documents_are_searchable() {
     assert!(out.hits.iter().all(|h| h.path != "Lighting.pdf"));
 }
 
-/// The FP16 file of bge-m3 comes from another repo: same vectors, and real
-/// token counts for text the estimate gets wrong. Needs both files (3.4 GB).
+/// Several models get FP16 and INT8 files from another repo: FP16 must give the
+/// same vectors as the original. `RAG_VARIANT_MODELS` (comma-separated) selects
+/// the models; all of them need about 11 GB of downloads.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
-async fn bge_m3_fp16_gives_the_same_vectors() {
+async fn converted_variants_match_the_original() {
     use rag_core::config::{ExecutionProvider, ModelVariant};
     use rag_core::embedder::{ensure_model, Embedder};
     let cache = std::env::var("RAG_TEST_MODELS").map(std::path::PathBuf::from).unwrap_or_else(|_| std::env::temp_dir());
+    let models = std::env::var("RAG_VARIANT_MODELS").unwrap_or_else(|_| "sentence-transformers/all-MiniLM-L6-v2".into());
     let texts: Vec<String> = [
         "void UHealthComponent::ApplyDamage(float Amount) { Health = FMath::Max(0.f, Health - Amount); }".to_string(),
         "Lumen is the dynamic global illumination and reflections system.".to_string(),
@@ -850,21 +852,56 @@ async fn bge_m3_fp16_gives_the_same_vectors() {
         (0..330).map(|i| format!("0x{:02X}, ", i * 37 % 256)).collect(),
     ]
     .into();
-    let mut vecs = Vec::new();
-    for variant in [ModelVariant::Fp32, ModelVariant::Fp16] {
-        let cancel = std::sync::atomic::AtomicBool::new(false);
-        ensure_model("BAAI/bge-m3", variant, &cache, &cancel, &mut |_, _, _| {}).await.unwrap();
-        let mut e = Embedder::load_with("BAAI/bge-m3", ExecutionProvider::Cpu, &cache, 2048, variant, None).unwrap();
-        assert_eq!(e.variant, variant);
-        let tokens = e.count_tokens(&texts).unwrap();
-        println!("{variant:?}: tokens {tokens:?}, chars {:?}", texts.iter().map(|t| t.len()).collect::<Vec<_>>());
-        assert!(tokens[3] > texts[3].len() / 2, "tables have far more tokens than chars / 3");
-        assert!(tokens[1] < 40, "padding is not counted: {tokens:?}");
-        vecs.push(e.embed_documents(&texts, texts.len()).unwrap());
+    for model in models.split(',') {
+        let mut base: Vec<Vec<f32>> = Vec::new();
+        for variant in [ModelVariant::Fp32, ModelVariant::Fp16, ModelVariant::Int8] {
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            ensure_model(model, variant, &cache, &cancel, &mut |_, _, _| {}).await.unwrap();
+            let mut e = Embedder::load_with(model, ExecutionProvider::Cpu, &cache, 2048, variant, None).unwrap();
+            if model.contains("embeddinggemma") && variant == ModelVariant::Fp16 {
+                assert_eq!(e.variant, ModelVariant::Fp32, "no FP16 for this model");
+                continue;
+            }
+            assert_eq!(e.variant, variant, "{model}: fell back");
+            let tokens = e.count_tokens(&texts).unwrap();
+            assert!(tokens[3] >= e.spec.max_context.min(500), "tables have far more tokens than chars / 3: {tokens:?}");
+            assert!(tokens[1] < 40, "padding is not counted: {tokens:?}");
+            let v = e.embed_documents(&texts, texts.len()).unwrap();
+            if variant == ModelVariant::Fp32 {
+                base = v;
+                continue;
+            }
+            let cos: Vec<f32> =
+                base.iter().zip(&v).map(|(a, b)| a.iter().zip(b).map(|(x, y)| x * y).sum()).collect();
+            println!("{model} {variant:?}: cosine {cos:?}, tokens {tokens:?}");
+            let min = if variant == ModelVariant::Fp16 { 0.999 } else { 0.85 };
+            assert!(cos.iter().all(|c| *c > min), "{model} {variant:?}: {cos:?}");
+        }
     }
-    for (a, b) in vecs[0].iter().zip(&vecs[1]) {
-        let cos: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
-        println!("cosine {cos}");
-        assert!(cos > 0.999, "{cos}");
+}
+
+/// FP16 rerankers from other repos score like the originals.
+/// `RAG_RERANKERS` (comma-separated) selects them.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn converted_rerankers_match_the_original() {
+    use rag_core::config::ExecutionProvider;
+    use rag_core::embedder::{cached_reranker, ensure_reranker};
+    let cache = std::env::var("RAG_TEST_MODELS").map(std::path::PathBuf::from).unwrap_or_else(|_| std::env::temp_dir());
+    let names = std::env::var("RAG_RERANKERS").unwrap_or_else(|_| "jinaai/jina-reranker-v2-base-multilingual".into());
+    for name in names.split(',') {
+        let mut scores: Vec<Vec<f32>> = Vec::new();
+        for fp16 in [false, true] {
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            ensure_reranker(name, fp16, &cache, &cancel, &mut |_, _, _| {}).await.unwrap();
+            let r = cached_reranker(name, ExecutionProvider::Cpu, &cache, fp16).unwrap();
+            let docs = vec!["void Heal(float Amount) { Health += Amount; }", "Lumen is a lighting system.", "Bananas are yellow."];
+            let mut res = r.lock().unwrap().rerank("How does Lumen lighting work?", docs, false, None).unwrap();
+            assert_eq!(res[0].index, 1, "{name}: {res:?}");
+            res.sort_by_key(|r| r.index);
+            scores.push(res.iter().map(|r| r.score).collect());
+        }
+        println!("{name}: FP32 {:?}, FP16 {:?}", scores[0], scores[1]);
+        assert!(scores[0].iter().zip(&scores[1]).all(|(a, b)| (a - b).abs() < 0.05), "{name}: {scores:?}");
     }
 }

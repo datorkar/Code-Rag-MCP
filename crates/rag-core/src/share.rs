@@ -387,7 +387,7 @@ async fn import_chunks(
         })
         .collect();
     let file_count = files.len();
-    Manifest { fingerprint: cfg.fingerprint(), files, boilerplate: manifest.boilerplate, building: false }.save(paths, &cfg.id)?;
+    Manifest { fingerprint: manifest.fingerprint, files, boilerplate: manifest.boilerplate, building: false }.save(paths, &cfg.id)?;
 
     store.rebuild_indices(&mut |_, _, _| {}).await?;
     let total = store.count().await?;

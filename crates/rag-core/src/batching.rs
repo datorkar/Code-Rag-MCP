@@ -67,7 +67,7 @@ pub fn batch_bytes(n: usize, len: usize, dim: usize, bytes: usize) -> u64 {
 /// Share of the video memory All-Index may fill; the rest is for the desktop
 /// and other programs. Windows does not report an overfull GPU: it moves
 /// memory to RAM until the whole PC stalls.
-const VRAM_SHARE: f64 = 0.6;
+const VRAM_SHARE: f64 = 0.65;
 /// GPU allocators round sizes up and keep freed blocks of earlier batch shapes.
 const ALLOCATOR_FACTOR: u64 = 4;
 /// Below this much per batch, one session is better than two.
@@ -136,7 +136,9 @@ mod tests {
                 let n = gpu_sessions(vram * GB, weights);
                 let limit = gpu_batch_limit(vram * GB, weights, n);
                 let worst = (weights + limit * ALLOCATOR_FACTOR) * n as u64;
-                assert!(worst <= vram * GB * 3 / 4, "{vram} GB, weights {weights}: {worst}");
+                // Only FP32 bge-m3 on 4 GB can't stay within the share: its weights alone are over half.
+                let share = if vram == 4 && weights > 2 * GB { 0.75 } else { VRAM_SHARE };
+                assert!(worst as f64 <= (vram * GB) as f64 * share, "{vram} GB, weights {weights}: {worst}");
             }
         }
         assert_eq!(gpu_sessions(16 * GB, GB * 113 / 100), 2);

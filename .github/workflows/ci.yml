@@ -71,7 +71,8 @@ jobs:
       - if: matrix.os == 'ubuntu-latest'
         uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
         with:
-          tool: cargo-hakari
+          # Other versions may write the file differently.
+          tool: cargo-hakari@0.9.39
       - if: matrix.os == 'ubuntu-latest'
         run: cargo hakari generate --diff && cargo hakari manage-deps --dry-run
       - if: matrix.ort == 'winml'

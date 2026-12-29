@@ -6,7 +6,9 @@ What changed for users in each version. The section of a version becomes its Git
 
 ### Fixed
 - **Indexing with bge-m3 could fill the video memory and freeze or crash the PC**, even with 16 GB. Batches and the number of model copies now depend on your GPU's memory and the model, and text with unusually many tokens (tables, number lists, generated code) is split into smaller batches.
-- bge-m3 runs in FP16 on the GPU, like most other models: half the memory. The next build with it downloads 1.1 GB once; existing indexes stay valid.
+- All-Index aims to use at most 65% of the GPU's memory while indexing.
+- **Half the GPU memory for more models:** bge-m3, the multilingual-e5 models, nomic-embed-text-v1, jina-v2-base-en, all-MiniLM-L6 and both bge rerankers now run in FP16 on the GPU. Results are the same and existing indexes stay valid. The next build downloads the smaller file once (1.1 GB for bge-m3).
+- **INT8 had no effect** for bge-m3, multilingual-e5, jina-v2-base-en, all-MiniLM-L6 and embeddinggemma. It works now; INT8 indexes with these models ask for a rebuild and stay searchable until then.
 
 ## 0.4.0 - 2026-12-28
 

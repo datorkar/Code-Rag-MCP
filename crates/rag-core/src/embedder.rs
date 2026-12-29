@@ -292,7 +292,7 @@ impl Embedder {
         let files = CachedFiles::of(&model, variant, cache_dir)?;
         let source = if files.variant || !files.fp32 { variant_source(&model, &files.repo, variant) } else { None };
         let variant_model = match source {
-            Some((repo, file)) => match load_variant_embedder(&model, (&repo, file), ep, cache_dir, max_length, threads) {
+            Some(source) => match load_variant_embedder(&model, &source, ep, cache_dir, max_length, threads) {
                 Ok(te) => {
                     tracing::info!("using {variant:?} variant of {}", spec.id);
                     Some(te)
@@ -462,15 +462,48 @@ pub fn cached_worker(
     })
 }
 
-/// Repo and file of a variant (`None` = the standard files). BAAI/bge-m3 has no
-/// FP16 file; Xenova/bge-m3 has the same weights converted to FP16.
-fn variant_source(model: &EmbeddingModel, repo: &str, variant: ModelVariant) -> Option<(String, &'static str)> {
+/// Where a variant is downloaded from. `files` holds the graph, then its
+/// external weights if they are a file of their own.
+struct VariantSource {
+    repo: String,
+    files: Vec<String>,
+}
+
+/// Models whose own repo lacks the variant, and a repo with the same weights
+/// converted to it.
+fn converted_repo(model: &EmbeddingModel, variant: ModelVariant) -> Option<&'static str> {
+    use EmbeddingModel::*;
+    match (model, variant) {
+        (BGEM3, _) => Some("Xenova/bge-m3"),
+        (MultilingualE5Small, _) => Some("Xenova/multilingual-e5-small"),
+        (MultilingualE5Base, _) => Some("Xenova/multilingual-e5-base"),
+        (MultilingualE5Large, _) => Some("Xenova/multilingual-e5-large"),
+        (JinaEmbeddingsV2BaseEN, _) => Some("Xenova/jina-embeddings-v2-base-en"),
+        (AllMiniLML6V2, _) => Some("Xenova/all-MiniLM-L6-v2"),
+        (NomicEmbedTextV1, ModelVariant::Fp16) => Some("Xenova/nomic-embed-text-v1"),
+        _ => None,
+    }
+}
+
+/// `None` = the model's standard files.
+fn variant_source(model: &EmbeddingModel, repo: &str, variant: ModelVariant) -> Option<VariantSource> {
     let file = variant.onnx_file()?;
-    let repo = match (model, variant) {
-        (EmbeddingModel::BGEM3, ModelVariant::Fp16) => "Xenova/bge-m3",
-        _ => repo,
-    };
-    Some((repo.to_string(), file))
+    let mut files = vec![file.to_string()];
+    if *model == EmbeddingModel::EmbeddingGemma300M {
+        if variant == ModelVariant::Fp16 {
+            return None; // Google: its activations do not fit FP16
+        }
+        files.push(format!("{file}_data"));
+    }
+    Some(VariantSource { repo: converted_repo(model, variant).unwrap_or(repo).to_string(), files })
+}
+
+/// Indexes built with INT8 before 0.4.1 really hold FP32 vectors for these
+/// models, because the INT8 file could not be loaded.
+pub(crate) fn int8_was_fp32(model_name: &str) -> bool {
+    resolve_model(model_name).is_ok_and(|m| {
+        converted_repo(&m, ModelVariant::Int8).is_some() || m == EmbeddingModel::EmbeddingGemma300M
+    })
 }
 
 /// Which files of a model are on disk.
@@ -487,7 +520,7 @@ impl CachedFiles {
         let cached = |repo: &str, f: &str| download::cache(cache_dir).model(repo.to_string()).get(f).is_some();
         let tokenizer = cached(&repo, "tokenizer.json");
         Ok(Self {
-            variant: tokenizer && variant_source(model, &repo, variant).is_some_and(|(r, f)| cached(&r, f)),
+            variant: tokenizer && variant_source(model, &repo, variant).is_some_and(|s| s.files.iter().all(|f| cached(&s.repo, f))),
             // Some models keep their weights in a second file.
             fp32: tokenizer && with_extra(&info.model_file, &info.additional_files).iter().all(|f| cached(&repo, f)),
             repo,
@@ -529,7 +562,7 @@ pub async fn ensure_reranker(
     let model = resolve_reranker(name)?;
     let info = TextRerank::get_model_info(&model);
     let files = with_extra(&info.model_file, &info.additional_files);
-    ensure_files(cache_dir, &info.model_code, fp16.then(|| (info.model_code.clone(), FP16_FILE)), files, cancel, on_progress).await
+    ensure_files(cache_dir, &info.model_code, fp16.then(|| reranker_fp16(&model)), files, cancel, on_progress).await
 }
 
 fn with_extra(file: &str, extra: &[String]) -> Vec<String> {
@@ -541,13 +574,13 @@ fn with_extra(file: &str, extra: &[String]) -> Vec<String> {
 async fn ensure_files(
     cache_dir: &Path,
     repo: &str,
-    variant: Option<(String, &str)>,
+    variant: Option<VariantSource>,
     files: Vec<String>,
     cancel: &std::sync::atomic::AtomicBool,
     on_progress: OnDownload<'_>,
 ) -> Result<()> {
-    if let Some((variant_repo, v)) = variant {
-        match download::fetch(cache_dir, &variant_repo, &[v.to_string()], cancel, &mut *on_progress).await {
+    if let Some(v) = variant {
+        match download::fetch(cache_dir, &v.repo, &v.files, cancel, &mut *on_progress).await {
             Err(e) if !e.is::<crate::Cancelled>() => tracing::warn!("{e:#}; using FP32"),
             r => return r,
         }
@@ -632,10 +665,30 @@ pub fn resolve_reranker(name: &str) -> Result<RerankerModel> {
 
 pub type SharedReranker = Arc<Mutex<TextRerank>>;
 
+fn reranker_fp16(model: &RerankerModel) -> VariantSource {
+    let repo = match model {
+        RerankerModel::BGERerankerBase => "Xenova/bge-reranker-base".to_string(),
+        RerankerModel::BGERerankerV2M3 => "onnx-community/bge-reranker-v2-m3-ONNX".to_string(),
+        m => TextRerank::get_model_info(m).model_code,
+    };
+    VariantSource { repo, files: vec![FP16_FILE.to_string()] }
+}
+
 pub fn cached_reranker(name: &str, ep: ExecutionProvider, cache_dir: &Path, fp16: bool) -> Result<SharedReranker> {
     touch();
-    let key = format!("{}|{ep:?}|fp16={fp16}", name.to_ascii_lowercase());
-    RERANKERS.get_or_load(key, || load_reranker(name, ep, cache_dir, fp16))
+    let model = resolve_reranker(name)?;
+    let cached = |repo: &str, f: &str| download::cache(cache_dir).model(repo.to_string()).get(f).is_some();
+    let (info, source) = (TextRerank::get_model_info(&model), reranker_fp16(&model));
+    // As for embedding models: a search uses the FP32 files that are there
+    // until the FP16 file has been downloaded by [`ensure_reranker`].
+    let on_disk = source.files.iter().all(|f| cached(&source.repo, f));
+    let fp32 = with_extra(&info.model_file, &info.additional_files).iter().all(|f| cached(&info.model_code, f));
+    let use_fp16 = fp16 && (on_disk || !fp32);
+    let key = |fp16: bool| format!("{}|{ep:?}|fp16={fp16}", name.to_ascii_lowercase());
+    if use_fp16 {
+        RERANKERS.map().remove(&key(false));
+    }
+    RERANKERS.get_or_load(key(use_fp16), || load_reranker(name, ep, cache_dir, use_fp16))
 }
 
 fn load_reranker(name: &str, ep: ExecutionProvider, cache_dir: &Path, fp16: bool) -> Result<SharedReranker> {
@@ -695,16 +748,22 @@ const FP16_FILE: &str = "onnx/model_fp16.onnx";
 
 fn load_variant_embedder(
     model: &EmbeddingModel,
-    (repo, file): (&str, &str),
+    source: &VariantSource,
     ep: ExecutionProvider,
     cache_dir: &Path,
     max_length: usize,
     threads: Option<usize>,
 ) -> Result<TextEmbedding> {
-    let onnx = std::fs::read(hf_file(cache_dir, repo, file)?)?;
+    let read = |f: &str| -> Result<Vec<u8>> { Ok(std::fs::read(hf_file(cache_dir, &source.repo, f)?)?) };
     // The tokenizer always comes from the model's own repo.
-    let code = &TextEmbedding::get_model_info(model)?.model_code;
-    let mut user = fastembed::UserDefinedEmbeddingModel::new(onnx, tokenizer_files(cache_dir, code)?);
+    let info = TextEmbedding::get_model_info(model)?;
+    let code = &info.model_code;
+    let mut user = fastembed::UserDefinedEmbeddingModel::new(read(&source.files[0])?, tokenizer_files(cache_dir, code)?);
+    for f in &source.files[1..] {
+        // The graph names the file without its folder.
+        user = user.with_external_initializer(f.rsplit('/').next().unwrap_or(f).to_string(), read(f)?);
+    }
+    user.output_key = info.output_key.clone();
     if let Some(p) = TextEmbedding::get_default_pooling_method(model) {
         user = user.with_pooling(p);
     }
@@ -725,7 +784,8 @@ fn load_variant_embedder(
 fn load_fp16_reranker(model: &RerankerModel, ep: ExecutionProvider, cache_dir: &Path) -> Result<TextRerank> {
     let info = TextRerank::get_model_info(model);
     let repo = info.model_code.clone();
-    let onnx = hf_file(cache_dir, &repo, FP16_FILE)?;
+    let source = reranker_fp16(model);
+    let onnx = hf_file(cache_dir, &source.repo, &source.files[0])?;
     let user = fastembed::UserDefinedRerankingModel::new(onnx, tokenizer_files(cache_dir, &repo)?);
     let (eps, policy) = crate::runtime::session_plan(ep);
     let mut opts = fastembed::RerankInitOptionsUserDefined::new()

@@ -324,7 +324,13 @@ impl IndexConfig {
         ix.chunk_overlap = parts.next()?.parse().ok()?;
         let flags: Vec<&str> = parts.collect();
         ix.html_source = flags.contains(&"htmlsrc");
-        ix.precision = if flags.contains(&"int8") { Precision::Int8 } else { Precision::Standard };
+        ix.precision = if flags.contains(&"int8b")
+            || (flags.contains(&"int8") && !crate::embedder::int8_was_fp32(&ix.embed_model))
+        {
+            Precision::Int8
+        } else {
+            Precision::Standard
+        };
         Some(ix)
     }
 
@@ -335,7 +341,12 @@ impl IndexConfig {
         // header skipping. Older indexes are rebuilt once.
         // FP32 and FP16 produce the same vectors, so only INT8 is a separate
         // class (switching to/from it rebuilds the index).
-        let class = if self.precision == Precision::Int8 { "|int8" } else { "" };
+        // `int8b`: models for which INT8 had no effect before 0.4.1.
+        let class = match self.precision {
+            Precision::Int8 if crate::embedder::int8_was_fp32(&self.embed_model) => "|int8b",
+            Precision::Int8 => "|int8",
+            Precision::Standard => "",
+        };
         // Models that gained a document prefix rebuild once.
         let dp = if crate::embedder::has_v3_doc_prefix(&self.embed_model) { "|dp" } else { "" };
         let html = if self.html_source { "|htmlsrc" } else { "" };
@@ -463,6 +474,20 @@ mod precision_tests {
         let base = ix.fingerprint();
         ix.precision = Precision::Int8;
         assert_ne!(ix.fingerprint(), base, "int8 needs a rebuild");
+    }
+
+    /// INT8 indexes of models whose INT8 file was missing hold FP32 vectors:
+    /// they are searched as such until they are rebuilt.
+    #[test]
+    fn old_int8_indexes_without_an_int8_model() {
+        let ix = |m: &str| IndexConfig { embed_model: m.into(), precision: Precision::Int8, ..Default::default() };
+        let m3 = ix("BAAI/bge-m3");
+        let old = m3.fingerprint().replace("int8b", "int8");
+        assert_ne!(old, m3.fingerprint(), "needs a rebuild");
+        assert_eq!(m3.as_built(&old).unwrap().precision, Precision::Standard);
+        assert_eq!(m3.as_built(&m3.fingerprint()).unwrap().precision, Precision::Int8);
+        // Others keep their fingerprint.
+        assert!(ix("BAAI/bge-small-en-v1.5").fingerprint().ends_with("|int8"));
     }
 
     #[test]
