@@ -18,6 +18,7 @@ pub mod isolate;
 pub mod lock;
 pub mod manifest;
 pub mod paths;
+mod prepared;
 pub mod runtime;
 pub mod share;
 pub mod snippet;

@@ -8,6 +8,7 @@ What changed for users in each version. The section of a version becomes its Git
 - Batches could stop growing too early on fast GPUs, because the time a batch waited for the other copy of the model was counted too.
 
 ### New
+- **Faster model loading with NVIDIA's TensorRT provider:** the version of the model prepared for your GPU is saved, so only the first load after a download or a provider update has to prepare it. It takes about as much disk space as the model.
 - The result of a build also shows the batch size it ended with, for example *batches up to 2 × 49k tokens*.
 
 ## 0.4.4 - 2026-12-30

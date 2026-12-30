@@ -6532,6 +6532,7 @@ dependencies = [
  "lancedb",
  "libc",
  "libloading 0.9.1",
+ "memchr",
  "ort",
  "pdf-extract",
  "quick-xml 0.42.0",

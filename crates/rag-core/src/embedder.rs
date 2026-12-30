@@ -11,6 +11,7 @@ use serde::Serialize;
 
 use crate::config::{ExecutionProvider, ModelVariant};
 use crate::download::{self, OnDownload};
+use crate::prepared::SavedModel;
 
 /// Model description for the GUI dropdown / MCP output.
 #[derive(Debug, Clone, Serialize)]
@@ -373,7 +374,7 @@ impl Embedder {
             None => None,
         };
         let variant_model = match source {
-            Some(source) => match load_variant_embedder(&model, &source, ep, cache_dir, max_length, threads) {
+            Some(source) => match load_variant_embedder(&model, &source, variant, ep, cache_dir, max_length, threads) {
                 Ok(te) => {
                     tracing::info!("using {variant:?} variant of {}", spec.id);
                     Some(te)
@@ -389,8 +390,22 @@ impl Embedder {
         let loaded = if variant_model.is_some() { variant } else { ModelVariant::Fp32 };
         let te = match variant_model {
             Some(te) => te,
-            None => TextEmbedding::try_new(opts)
-                .with_context(|| format!("initialising embedding model {}", spec.id))?,
+            None => {
+                let original = || {
+                    TextEmbedding::try_new(opts).with_context(|| format!("initialising embedding model {}", spec.id))
+                };
+                // Quantized models hardly run on the GPU providers that compile.
+                let info = TextEmbedding::get_model_info(&model)?;
+                let on_disk = if files.fp32 && !is_builtin_quantized(&model) {
+                    with_extra(&info.model_file, &info.additional_files)
+                        .iter()
+                        .map(|f| hf_file(cache_dir, &files.repo, f))
+                        .collect::<Result<Vec<_>>>()?
+                } else {
+                    Vec::new()
+                };
+                load_saved_or(&model, &on_disk, ep, cache_dir, max_length, threads, original)?
+            }
         };
         let (query_prefix, doc_prefix) = prefixes(&model);
         Ok(Self { model: te, spec, variant: loaded, fallback, query_prefix, doc_prefix })
@@ -696,6 +711,33 @@ pub fn max_length_for_chunk_size(chunk_size: usize, multilingual: bool) -> usize
 mod tests {
     use super::*;
 
+    /// Downloads a model (or set RAG_TEST_MODELS).
+    #[test]
+    #[ignore]
+    fn compiled_models_embed_like_the_original() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = std::env::var("RAG_TEST_MODELS").map(Into::into).unwrap_or(tmp.path().to_path_buf());
+        let ep = ExecutionProvider::Cpu;
+        let model = resolve_model("BAAI/bge-small-en-v1.5").unwrap();
+        let texts = ["void ApplyDamage(float Amount)", "A longer text, so that one of the two is padded."];
+        for variant in [ModelVariant::Fp32, ModelVariant::Fp16] {
+            let mut original = Embedder::load_with("BAAI/bge-small-en-v1.5", ep, &cache, 256, variant, None).unwrap();
+            let info = TextEmbedding::get_model_info(&model).unwrap();
+            let file = match variant_source(&model, &info.model_code, variant) {
+                Some(s) => hf_file(&cache, &s.repo, &s.files[0]).unwrap(),
+                None => hf_file(&cache, &info.model_code, &info.model_file).unwrap(),
+            };
+            let onnx = SavedModel::for_test(tmp.path(), &file, ep).read_or_create().expect("compiles");
+            let mut compiled = load_onnx(&model, onnx, Vec::new(), ep, &cache, 256, None).unwrap();
+            let a = original.model.embed(texts, None).unwrap();
+            let b = compiled.embed(texts, None).unwrap();
+            for (a, b) in a.iter().zip(&b) {
+                let cos: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+                assert!(cos > 0.9999, "{variant:?}: {cos}");
+            }
+        }
+    }
+
     #[test]
     fn resolves_aliases_and_codes() {
         assert_eq!(resolve_model("BAAI/bge-base-en-v1.5").unwrap(), EmbeddingModel::BGEBaseENV15);
@@ -835,22 +877,71 @@ fn tokenizer_files(cache_dir: &Path, repo: &str) -> Result<fastembed::TokenizerF
 
 const FP16_FILE: &str = "onnx/model_fp16.onnx";
 
+/// Loads the version compiled for the GPU, if the provider can save one and it
+/// works; otherwise `original`. `files` holds the graph, then its weights.
+fn load_saved_or(
+    model: &EmbeddingModel,
+    files: &[std::path::PathBuf],
+    ep: ExecutionProvider,
+    cache_dir: &Path,
+    max_length: usize,
+    threads: Option<usize>,
+    original: impl FnOnce() -> Result<TextEmbedding>,
+) -> Result<TextEmbedding> {
+    let Some(saved) = SavedModel::new(cache_dir, files, ep) else { return original() };
+    let Some(onnx) = saved.read_or_create() else { return original() };
+    match load_onnx(model, onnx, Vec::new(), ep, cache_dir, max_length, threads) {
+        Ok(te) => Ok(te),
+        Err(e) => {
+            // If the original fails as well, the saved model is not to blame.
+            let te = original()?;
+            saved.reject(&format!("{e:#}"));
+            Ok(te)
+        }
+    }
+}
+
 fn load_variant_embedder(
     model: &EmbeddingModel,
     source: &VariantSource,
+    variant: ModelVariant,
     ep: ExecutionProvider,
     cache_dir: &Path,
     max_length: usize,
     threads: Option<usize>,
 ) -> Result<TextEmbedding> {
-    let read = |f: &str| -> Result<Vec<u8>> { Ok(std::fs::read(hf_file(cache_dir, &source.repo, f)?)?) };
+    let files =
+        source.files.iter().map(|f| hf_file(cache_dir, &source.repo, f)).collect::<Result<Vec<_>>>()?;
+    let original = || {
+        let mut weights = Vec::new();
+        for (name, path) in source.files.iter().zip(&files).skip(1) {
+            // The graph names the file without its folder.
+            weights.push((name.rsplit('/').next().unwrap_or(name).to_string(), std::fs::read(path)?));
+        }
+        load_onnx(model, std::fs::read(&files[0])?, weights, ep, cache_dir, max_length, threads)
+    };
+    // Quantized models hardly run on the GPU providers that compile.
+    if variant == ModelVariant::Int8 {
+        return original();
+    }
+    load_saved_or(model, &files, ep, cache_dir, max_length, threads, original)
+}
+
+/// A session for `onnx`, used like `model`.
+fn load_onnx(
+    model: &EmbeddingModel,
+    onnx: Vec<u8>,
+    weights: Vec<(String, Vec<u8>)>,
+    ep: ExecutionProvider,
+    cache_dir: &Path,
+    max_length: usize,
+    threads: Option<usize>,
+) -> Result<TextEmbedding> {
     // The tokenizer always comes from the model's own repo.
     let info = TextEmbedding::get_model_info(model)?;
-    let code = &info.model_code;
-    let mut user = fastembed::UserDefinedEmbeddingModel::new(read(&source.files[0])?, tokenizer_files(cache_dir, code)?);
-    for f in &source.files[1..] {
-        // The graph names the file without its folder.
-        user = user.with_external_initializer(f.rsplit('/').next().unwrap_or(f).to_string(), read(f)?);
+    let mut user = fastembed::UserDefinedEmbeddingModel::new(onnx, tokenizer_files(cache_dir, &info.model_code)?);
+    for (name, bytes) in weights {
+        user = user.with_external_initializer(name, bytes);
     }
     user.output_key = info.output_key.clone();
     if let Some(p) = TextEmbedding::get_default_pooling_method(model) {

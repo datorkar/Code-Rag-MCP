@@ -35,8 +35,8 @@ pub const WINML_DIR_ENV: &str = "ALL_INDEX_WINML_DIR";
 
 struct State {
     env: Environment,
-    /// Plugin EPs registered with `env` (by name), to avoid double registration.
-    registered: Mutex<Vec<String>>,
+    /// Name and version of the plugin EPs registered with `env`, to avoid double registration.
+    registered: Mutex<Vec<(String, String)>>,
     #[allow(dead_code)]
     dll_dir: Option<PathBuf>,
 }
@@ -175,13 +175,13 @@ fn register_ready(state: &State) -> Result<Vec<String>> {
         }
         let Some(lib) = p.library_path.as_ref() else { continue };
         let mut reg = state.registered.lock().unwrap();
-        if reg.iter().any(|n| n == &p.name) {
+        if reg.iter().any(|(n, _)| n == &p.name) {
             continue;
         }
         match state.env.register_ep_library(&p.name, lib) {
             Ok(()) => {
                 tracing::info!("registered Windows ML provider {} {} ({})", p.name, p.version, lib.display());
-                reg.push(p.name.clone());
+                reg.push((p.name.clone(), p.version.clone()));
                 newly.push(p.name);
             }
             Err(e) => tracing::warn!("could not register {}: {e}", p.name),
@@ -244,7 +244,7 @@ pub fn info() -> Result<RuntimeInfo> {
     Ok(RuntimeInfo {
         flavour: FLAVOUR,
         dll_dir: st.dll_dir.as_ref().map(|d| d.display().to_string()),
-        registered_providers: st.registered.lock().unwrap().clone(),
+        registered_providers: st.registered.lock().unwrap().iter().map(|(name, _)| name.clone()).collect(),
         devices,
         vendor_gpu,
     })
@@ -359,6 +359,35 @@ impl KeepAwake {
 
 fn is_builtin_ep(ep: &str) -> bool {
     matches!(ep, "CPUExecutionProvider" | "DmlExecutionProvider")
+}
+
+#[cfg(feature = "winml")]
+const NVIDIA_EP: &str = "NvTensorRTRTXExecutionProvider";
+
+/// Identifies the provider (and its version) that compiles models on every
+/// load for this setting, if its result can be saved (see [`crate::prepared`]).
+/// Only NVIDIA's so far; the others are untested.
+pub(crate) fn compiling_provider(ep: ExecutionProvider) -> Option<String> {
+    #[cfg(feature = "winml")]
+    {
+        if matches!(ep, ExecutionProvider::Cpu | ExecutionProvider::Npu | ExecutionProvider::Directml) {
+            return None;
+        }
+        // ORT picks among the vendor providers: there must be no other.
+        let info = info().ok()?;
+        let mut vendor = info.devices.iter().filter(|d| d.kind == "gpu" && !is_builtin_ep(&d.ep)).peekable();
+        vendor.peek()?;
+        if !vendor.all(|d| d.ep == NVIDIA_EP) {
+            return None;
+        }
+        let registered = state().ok()?.registered.lock().unwrap();
+        registered.iter().find(|(name, _)| name == NVIDIA_EP).map(|(name, version)| format!("{name} {version}"))
+    }
+    #[cfg(not(feature = "winml"))]
+    {
+        let _ = ep;
+        None
+    }
 }
 
 /// How a session should pick its device: explicit EP list and/or an ORT

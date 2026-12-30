@@ -29,6 +29,7 @@ dirs = "7"
 toml_edit = "0.25"
 ignore = "0.4"
 blake3 = { version = "1", features = ["mmap"] }
+memchr = "2"
 futures = "0.3"
 rayon = "1"
 zstd = "0.13"

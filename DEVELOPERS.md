@@ -111,12 +111,12 @@ config.json              global settings + per-index config
 manifests/<id>.json      fingerprint, relative_path -> {blake3, size, mtime}, boilerplate header hashes
 locks/<id>.lock          advisory lock (app indexing vs MCP search/auto-sync)
 lancedb/idx_<id>.lance   path, start_line, end_line, text, context, fts_text, text_hash, vector
-models/                  Hugging Face model cache
+models/                  Hugging Face model cache; `prepared/` holds models compiled by NVIDIA's provider (`rag_core::prepared`)
 ```
 
 An index's **fingerprint** (`v3|model|chunk size|overlap[|int8][|dp]`) is stored in its manifest; when the config changes it, the next sync is a full rebuild.
 
-Environment variables: `ALL_INDEX_HOME` (data dir), `ALL_INDEX_WINML_DIR` (Windows ML runtime dir), `ALL_INDEX_FP16=0|1` (override FP16 on GPU), `RUST_LOG` (logging; `allindexmcp` logs to stderr only).
+Environment variables: `ALL_INDEX_HOME` (data dir), `ALL_INDEX_WINML_DIR` (Windows ML runtime dir), `ALL_INDEX_FP16=0|1` (override FP16 on GPU), `ALL_INDEX_SAVED_MODELS=0` (always load the original model instead of the compiled one in `models/prepared/`), `RUST_LOG` (logging; `allindexmcp` logs to stderr only).
 
 ## How indexing works
 
