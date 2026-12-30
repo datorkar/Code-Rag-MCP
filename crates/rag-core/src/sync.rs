@@ -310,16 +310,62 @@ impl GpuWatch {
 #[derive(Clone)]
 enum Sessions {
     Fixed(usize),
-    /// As many as the free video memory allows, which depends on the variant
-    /// that could be loaded.
+    /// One, and a second one behind it if the free video memory allows, which
+    /// depends on the variant that could be loaded.
     Fit(GpuWatch),
 }
 
 /// The embedding model, downloaded and loaded in the background while files are
 /// scanned and chunked. Dropping it stops the work at the next step.
 struct ModelLoad {
-    task: tokio::task::JoinHandle<Result<Vec<embedder::SharedEmbedder>>>,
+    task: tokio::task::JoinHandle<Result<Loaded>>,
     stage: tokio::sync::watch::Receiver<LoadStage>,
+}
+
+struct Loaded {
+    workers: Vec<embedder::SharedEmbedder>,
+    second: Option<SecondCopy>,
+}
+
+type LoadCopy = Arc<dyn Fn(usize) -> Result<embedder::SharedEmbedder> + Send + Sync>;
+
+/// A second copy of the model for the GPU. Loading takes as long as for the
+/// first one, which already works in the meantime.
+struct SecondCopy {
+    load: LoadCopy,
+    task: Option<tokio::task::JoinHandle<Result<embedder::SharedEmbedder>>>,
+}
+
+impl SecondCopy {
+    /// Does nothing if it is loading already.
+    fn start(&mut self) {
+        if self.task.is_none() {
+            let load = self.load.clone();
+            self.task = Some(tokio::task::spawn_blocking(move || load(1)));
+        }
+    }
+
+    async fn loaded(&mut self) -> Result<embedder::SharedEmbedder> {
+        let r = match &mut self.task {
+            Some(t) => t.await,
+            None => std::future::pending().await,
+        };
+        self.task = None;
+        r?
+    }
+}
+
+impl Drop for SecondCopy {
+    /// Not needed any more: a load can't be stopped, so unload what comes out.
+    fn drop(&mut self) {
+        if let (Some(t), Ok(rt)) = (self.task.take(), tokio::runtime::Handle::try_current()) {
+            rt.spawn(async move {
+                if let Ok(Ok(e)) = t.await {
+                    embedder::unload(vec![e]);
+                }
+            });
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -329,7 +375,16 @@ enum LoadStage {
 }
 
 impl ModelLoad {
-    fn start(paths: &Paths, cfg: &IndexConfig, app: &AppConfig, max_len: usize, want: Sessions, cancel: Arc<AtomicBool>) -> Self {
+    /// `large`: load a second copy right away, before the amount of work is known.
+    fn start(
+        paths: &Paths,
+        cfg: &IndexConfig,
+        app: &AppConfig,
+        max_len: usize,
+        want: Sessions,
+        large: bool,
+        cancel: Arc<AtomicBool>,
+    ) -> Self {
         let (tx, stage) = tokio::sync::watch::channel(LoadStage::Loading);
         let (model, variant, dir) = (cfg.embed_model.clone(), cfg.model_variant(app), paths.models_dir());
         let (ep, threads) = (app.execution_provider, app.intra_threads());
@@ -340,38 +395,36 @@ impl ModelLoad {
             .await?;
             tx.send_replace(LoadStage::Loading);
             let t = Instant::now();
-            let mut sessions: Vec<embedder::SharedEmbedder> = Vec::new();
-            loop {
-                let w = sessions.len();
-                let workers = match (&want, sessions.first()) {
-                    (Sessions::Fixed(n), _) => (*n).max(1),
-                    (Sessions::Fit(_), None) => 1,
-                    (Sessions::Fit(gpu), Some(e)) => {
-                        // Not held for long: only a search could be using it.
-                        let weights = e.lock().unwrap_or_else(|e| e.into_inner()).weight_bytes();
-                        let gpu = gpu.clone();
-                        tokio::task::spawn_blocking(move || gpu.read(weights).0.sessions(weights)).await?
-                    }
-                };
-                if w >= workers {
-                    break;
-                }
+            let load: LoadCopy =
+                Arc::new(move |w| embedder::cached_worker(&model, ep, &dir, max_len, variant, threads, w));
+            let count = if let Sessions::Fixed(n) = want { n.max(1) } else { 1 };
+            let mut workers = Vec::new();
+            for w in 0..count {
                 check(&cancel)?;
-                let (model, dir) = (model.clone(), dir.clone());
-                sessions.push(
-                    tokio::task::spawn_blocking(move || embedder::cached_worker(&model, ep, &dir, max_len, variant, threads, w))
-                        .await??,
-                );
+                let load = load.clone();
+                workers.push(tokio::task::spawn_blocking(move || load(w)).await??);
             }
-            tracing::info!("{model} ready in {:.1}s ({} session(s))", t.elapsed().as_secs_f64(), sessions.len());
-            Ok(sessions)
+            let mut second = None;
+            if let Sessions::Fit(gpu) = want {
+                // Not held for long: only a search could be using it.
+                let weights = workers[0].lock().unwrap_or_else(|e| e.into_inner()).weight_bytes();
+                if tokio::task::spawn_blocking(move || gpu.read(weights).0.sessions(weights)).await? > 1 {
+                    let mut copy = SecondCopy { load, task: None };
+                    if large {
+                        copy.start();
+                    }
+                    second = Some(copy);
+                }
+            }
+            tracing::info!("model ready in {:.1}s ({} session(s))", t.elapsed().as_secs_f64(), workers.len());
+            Ok(Loaded { workers, second })
         });
         Self { task, stage }
     }
 
     /// Wait for the sessions, reporting what is still being done. Also returns
     /// the seconds spent waiting for the load (not the download).
-    async fn wait(mut self, rep: &mut Reporter, name: &str) -> Result<(Vec<embedder::SharedEmbedder>, f64)> {
+    async fn wait(mut self, rep: &mut Reporter, name: &str) -> Result<(Loaded, f64)> {
         let mut loading: Option<Instant> = None;
         while !self.task.is_finished() {
             let stage = *self.stage.borrow_and_update();
@@ -395,8 +448,8 @@ impl ModelLoad {
                 break;
             }
         }
-        let sessions = (&mut self.task).await??;
-        Ok((sessions, loading.map_or(0.0, |t| t.elapsed().as_secs_f64())))
+        let loaded = (&mut self.task).await??;
+        Ok((loaded, loading.map_or(0.0, |t| t.elapsed().as_secs_f64())))
     }
 }
 
@@ -460,7 +513,7 @@ async fn sync_inner(
         (0, _) => Sessions::Fixed(1),
         (n, _) => Sessions::Fixed(n.min(8)),
     };
-    let load_model = || ModelLoad::start(paths, &cfg, &app, max_len, sessions.clone(), cancel.clone());
+    let load_model = || ModelLoad::start(paths, &cfg, &app, max_len, sessions.clone(), full, cancel.clone());
     // A full build needs the model for sure (if the folder is there);
     // otherwise only once changed files are found.
     let mut model = (full && std::path::Path::new(&cfg.root_path).is_dir()).then(load_model);
@@ -633,6 +686,7 @@ async fn sync_inner(
     let out = {
         let (cfg, cancel) = (cfg.clone(), cancel.clone());
         let threads = app.intra_threads();
+        let readers = if low { READERS_LOW } else { READERS };
         let (cb, base) = (rep.cb.clone(), rep.p.clone());
         tokio::task::spawn_blocking(move || {
             let last = Mutex::new(Instant::now());
@@ -647,7 +701,7 @@ async fn sync_inner(
                 }
             };
             let chunk = |rel: &str, text: &str| chunk_file(rel, text, cfg.format(rel), chunk_size, overlap, &boilerplate);
-            chunk_files(&jobs, &cpu_pool(threads)?, |rel| cfg.format(rel), chunk, full, &cancel, report)
+            chunk_files(&jobs, &cpu_pool(threads)?, readers, |rel| cfg.format(rel), chunk, full, &cancel, report)
         })
         .await??
     };
@@ -766,7 +820,14 @@ async fn sync_inner(
         let mut cancelled = false;
         if !unique.is_empty() {
             let load = model.take().unwrap_or_else(load_model);
-            let (mut workers, waited) = load.wait(rep, &spec.id).await?;
+            let (Loaded { mut workers, mut second }, waited) = load.wait(rep, &spec.id).await?;
+            match &mut second {
+                Some(s) if unique.len() >= SECOND_COPY_CHUNKS => s.start(),
+                // One copy is done before another would be loaded.
+                _ => second = None,
+            }
+            // Limits count the second copy from the start.
+            let copies = workers.len() + second.is_some() as usize;
             report.timings.load_model = waited;
 
             let variant = cfg.model_variant(&app);
@@ -780,10 +841,9 @@ async fn sync_inner(
             // token budget only keeps batches at a sensible size.
             let mut sizer = watch.as_ref().map(|w| {
                 let (vram, own) = w.read(weights);
-                let s = crate::batching::BatchSizer::new(weights, workers.len(), own);
+                let s = crate::batching::BatchSizer::new(weights, copies, own.filter(|_| second.is_none()));
                 tracing::info!(
-                    "[{index_id}] {} session(s), {vram:?}, up to {} MB per batch",
-                    workers.len(),
+                    "[{index_id}] {copies} session(s), {vram:?}, up to {} MB per batch",
                     s.limit(vram) >> 20
                 );
                 s
@@ -794,7 +854,7 @@ async fn sync_inner(
                 0 => crate::batching::CPU_TOKEN_BUDGET,
                 n => n,
             };
-            let budget = Arc::new(std::sync::atomic::AtomicUsize::new((total_budget / workers.len()).max(512)));
+            let budget = Arc::new(std::sync::atomic::AtomicUsize::new((total_budget / copies).max(512)));
             let reused_msg = (report.chunks_reused > 0).then(|| format!("{} chunks reused", report.chunks_reused));
             rep.phase(Phase::Embedding, reused_msg);
             rep.embed_start = Some(Instant::now());
@@ -825,12 +885,17 @@ async fn sync_inner(
                     let before = workers.len();
                     embedder::unload(std::mem::take(&mut workers));
                     let load = load_model();
-                    workers = load.wait(rep, &spec.id).await?.0;
+                    let loaded = load.wait(rep, &spec.id).await?.0;
+                    (workers, second) = (loaded.workers, loaded.second);
+                    if let Some(s) = &mut second {
+                        s.start();
+                    }
                     free = (0..workers.len()).collect();
+                    let copies = workers.len() + second.is_some() as usize;
                     // The same tokens in total, from however many copies fit now.
-                    budget.store(budget.load(Ordering::Relaxed) * before / workers.len(), Ordering::Relaxed);
+                    budget.store(budget.load(Ordering::Relaxed) * before / copies, Ordering::Relaxed);
                     if let (Some(w), Some(s)) = (&watch, &mut sizer) {
-                        *s = s.reloaded(weights, workers.len(), w.read(weights).1);
+                        *s = s.reloaded(weights, copies, w.read(weights).1.filter(|_| second.is_none()));
                     }
                     if let Some(m) = &mut rep.p.model {
                         m.sessions = workers.len();
@@ -861,7 +926,8 @@ async fn sync_inner(
                         if let Some(own) = own {
                             s.sample(own);
                             over = s.should_release(vram, own).then(|| over.unwrap_or_else(Instant::now));
-                            release = over.is_some_and(|t| t.elapsed() >= RELEASE_AFTER)
+                            release = second.is_none()
+                                && over.is_some_and(|t| t.elapsed() >= RELEASE_AFTER)
                                 && released.is_none_or(|t| t.elapsed() >= RELEASE_PAUSE);
                         }
                         if let Some(m) = &mut rep.p.model {
@@ -914,6 +980,31 @@ async fn sync_inner(
                                 next_read += 1;
                             }
                             ready.sort_by_key(|r| std::cmp::Reverse(r.tokens));
+                            break None;
+                        }
+                        copy = async { second.as_mut().unwrap().loaded().await }, if second.is_some() && !cancelled => {
+                            second = None;
+                            match copy {
+                                Ok(e) => {
+                                    free.push(workers.len());
+                                    workers.push(e);
+                                    // Measured anew: loading takes extra memory for a moment.
+                                    if let Some(s) = &mut sizer {
+                                        *s = s.reloaded(weights, workers.len(), None);
+                                    }
+                                }
+                                Err(e) => {
+                                    // The first copy gets everything.
+                                    tracing::warn!("[{index_id}] second copy of the model: {e:#}");
+                                    budget.store(budget.load(Ordering::Relaxed) * 2, Ordering::Relaxed);
+                                    if let Some(s) = &mut sizer {
+                                        *s = s.reloaded(weights, workers.len(), None);
+                                    }
+                                }
+                            }
+                            if let Some(m) = &mut rep.p.model {
+                                m.sessions = workers.len();
+                            }
                             break None;
                         }
                         Some(done) = futures::StreamExt::next(&mut inflight), if !inflight.is_empty() => break Some(done),
@@ -990,6 +1081,8 @@ async fn sync_inner(
 /// Files read at the same time while chunking. Reading waits for the drive (and
 /// a virus scanner), not the CPU, so this does not depend on the cores.
 const READERS: usize = 32;
+/// The same in low-impact mode.
+const READERS_LOW: usize = 8;
 /// Read, but not chunked yet. Bounds the memory for file contents.
 const READ_AHEAD: usize = 64;
 const LARGE_FILE: u64 = 256 << 10;
@@ -1015,11 +1108,12 @@ struct ChunkedFile {
     partial: bool,
 }
 
-/// Read and chunk files: a few threads read ahead, `pool` does the CPU work.
+/// Read and chunk files: `readers` threads read ahead, `pool` does the CPU work.
 /// Each file is read once, also when its hash is wanted (`hash`).
 fn chunk_files(
     jobs: &[(String, std::path::PathBuf)],
     pool: &rayon::ThreadPool,
+    readers: usize,
     format: impl Fn(&str) -> extract::Format + Sync,
     chunk: impl Fn(&str, &str) -> Vec<Chunk> + Sync,
     hash: bool,
@@ -1078,7 +1172,7 @@ fn chunk_files(
     let (next, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let mut files: Vec<(usize, ChunkedFile)> = std::thread::scope(|s| {
         let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Content)>(READ_AHEAD);
-        for _ in 0..READERS.min(jobs.len()) {
+        for _ in 0..readers.min(jobs.len()) {
             let (tx, next, format) = (tx.clone(), &next, &format);
             s.spawn(move || loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
@@ -1155,6 +1249,8 @@ const RELEASE_AFTER: Duration = Duration::from_secs(2);
 /// Time between two such reloads.
 const RELEASE_PAUSE: Duration = Duration::from_secs(60);
 
+/// A second copy of the model pays off from about this many chunks.
+const SECOND_COPY_CHUNKS: usize = 2000;
 /// Chunks tokenized ahead of the GPU.
 const READY_CHUNKS: usize = 2048;
 

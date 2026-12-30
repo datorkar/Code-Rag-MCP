@@ -2,7 +2,7 @@
 
 What changed for users in each version. The section of a version becomes its GitHub release notes, so every version needs one.
 
-## 0.4.3 - 2026-12-30
+## 0.4.4 - 2026-12-30
 
 ### New
 - **Indexing makes room for other programs:** All-Index checks the free video memory before every batch and uses up to 75% of it for batches. If a program such as the Unreal editor needs more while you index, batches shrink and All-Index gives memory back.
@@ -10,6 +10,7 @@ What changed for users in each version. The section of a version becomes its Git
 - The safety margin for batches is now measured on your GPU instead of assumed, so batches can be larger where there is room.
 - The progress panel shows how much GPU memory All-Index uses, how much it allows itself, and what other programs use.
 - **Better use of fast GPUs:** batches grow as long as that makes your GPU faster, text is prepared before the GPU needs it, and batches are filled up instead of being cut into a large and a small one.
+- **Indexing starts sooner:** the second copy of the model loads while the first one already works, and small updates don't load it at all.
 - **Less disk work before embedding:** a full build reads every file once instead of up to three times. Reading and chunking no longer wait for each other, and all CPU cores stay busy until the end.
 
 ## 0.4.2 - 2026-12-30

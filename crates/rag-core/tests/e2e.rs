@@ -1000,3 +1000,40 @@ async fn full_builds_store_the_hashes_updates_compare() {
     assert_eq!((again.files_added, again.files_modified, again.files_removed), (0, 0, 0));
     assert_eq!(again.total_chunks, full.total_chunks);
 }
+
+/// The second copy of the model joins a large build that has already started;
+/// a small one is done with the first.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn second_model_copy_joins_large_builds() {
+    const GB: u64 = 1 << 30;
+    let (_d, src, engine) = fixture("a", 3);
+    engine.update_settings(|c| c.resource_mode = rag_core::ResourceMode::Max).unwrap();
+    let mut ix = engine.config().unwrap().index("a").unwrap().clone();
+    ix.chunk_size = 100;
+    engine.save_index(ix, Some("a")).unwrap();
+    let sessions: Arc<Mutex<Vec<usize>>> = Default::default();
+    let s = sessions.clone();
+    let progress: rag_core::ProgressFn = Arc::new(move |p| {
+        if let (rag_core::Phase::Embedding, Some(m)) = (p.phase, &p.model) {
+            s.lock().unwrap().push(m.sessions);
+        }
+    });
+    let gpu: rag_core::sync::SimulatedGpu =
+        Arc::new(|| rag_core::vram::Reading { total: 16 * GB, own: GB, others: GB });
+    let opts = || SyncOptions {
+        force_full: true,
+        progress: Some(progress.clone()),
+        simulated_gpu: Some(gpu.clone()),
+        ..Default::default()
+    };
+    engine.sync("a", opts()).await.unwrap();
+    assert!(sessions.lock().unwrap().iter().all(|&n| n == 1));
+    let body: String = (0..2500).map(|i| format!("int32 Value{i} = Compute{i}(Seed, {i}, Scale{i}, Offset{i}, Bias{i});\n")).collect();
+    std::fs::write(src.path().join("Many.cpp"), body).unwrap();
+    sessions.lock().unwrap().clear();
+    let r = engine.sync("a", opts()).await.unwrap();
+    assert!(r.chunks_embedded >= 2000 && r.chunks_embedded == r.total_chunks, "{}", r.chunks_embedded);
+    let sessions = sessions.lock().unwrap();
+    assert_eq!((sessions.first(), sessions.last()), (Some(&1), Some(&2)));
+}
