@@ -2,6 +2,14 @@
 
 What changed for users in each version. The section of a version becomes its GitHub release notes, so every version needs one.
 
+## 0.4.3 - 2026-12-30
+
+### New
+- **Indexing makes room for other programs:** All-Index checks the free video memory before every batch and uses up to 75% of it for batches. If a program such as the Unreal editor needs more while you index, batches shrink and All-Index gives memory back.
+- With the model included, All-Index uses at most 80% of the GPU's memory (was 65%). If the use can't be measured, it stays at 65%.
+- The safety margin for batches is now measured on your GPU instead of assumed, so batches can be larger where there is room.
+- The progress panel shows how much GPU memory All-Index uses, how much it allows itself, and what other programs use.
+
 ## 0.4.2 - 2026-12-30
 
 ### New

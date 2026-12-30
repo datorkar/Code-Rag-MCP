@@ -64,29 +64,131 @@ pub fn batch_bytes(n: usize, len: usize, dim: usize, bytes: usize) -> u64 {
     (n * len * bytes) as u64 * per_token as u64
 }
 
-/// Share of the video memory All-Index may fill; the rest is for the desktop
-/// and other programs. Windows does not report an overfull GPU: it moves
-/// memory to RAM until the whole PC stalls.
-const VRAM_SHARE: f64 = 0.65;
+/// Share of the video memory All-Index may fill, the model included. Windows
+/// does not report an overfull GPU: it moves memory to RAM until the whole PC
+/// stalls.
+const MAX_SHARE: f64 = 0.80;
+/// Share of what other programs and the model leave free that batches may use.
+const FREE_SHARE: f64 = 0.75;
+/// Instead of both when the use by other programs is unknown.
+const BLIND_SHARE: f64 = 0.65;
 /// GPU allocators round sizes up and keep freed blocks of earlier batch shapes.
-const ALLOCATOR_FACTOR: u64 = 4;
+/// A cautious guess, replaced by a measured value ([`BatchSizer`]).
+const ALLOCATOR_FACTOR: f64 = 4.0;
 /// Below this much per batch, one session is better than two.
 const MIN_SHARED_BATCH: u64 = 600 << 20;
 const MIN_BATCH: u64 = 128 << 20;
 /// Assumed when the video memory can't be read.
 pub const UNKNOWN_VRAM: u64 = 8 << 30;
 
-/// Working memory for each batch when `sessions` copies of a model with
-/// `weights` bytes share a GPU.
-pub fn gpu_batch_limit(vram: u64, weights: u64, sessions: usize) -> u64 {
-    let n = sessions.max(1) as u64;
-    let usable = (vram as f64 * VRAM_SHARE) as u64;
-    (usable.saturating_sub(weights * n) / n / ALLOCATOR_FACTOR).max(MIN_BATCH)
+/// Video memory to share with other programs.
+#[derive(Debug, Clone, Copy)]
+pub struct Vram {
+    pub total: u64,
+    /// `None` if it can't be measured.
+    pub others: Option<u64>,
 }
 
-/// How many copies of the model fit next to useful batches.
-pub fn gpu_sessions(vram: u64, weights: u64) -> usize {
-    if gpu_batch_limit(vram, weights, GPU_WORKERS) >= MIN_SHARED_BATCH { GPU_WORKERS } else { 1 }
+impl Vram {
+    /// What batches may use together when the model takes `model` bytes.
+    fn working(&self, model: u64) -> u64 {
+        let share = |bytes: u64, s: f64| (bytes as f64 * s) as u64;
+        match self.others {
+            Some(o) => share(self.total, MAX_SHARE)
+                .saturating_sub(model)
+                .min(share(self.total.saturating_sub(o).saturating_sub(model), FREE_SHARE)),
+            None => share(self.total, BLIND_SHARE).saturating_sub(model),
+        }
+    }
+
+    /// Working memory for each batch when `sessions` copies of the model
+    /// (`model` bytes together) share the GPU.
+    fn batch_limit(&self, model: u64, sessions: usize, factor: f64) -> u64 {
+        ((self.working(model) / sessions.max(1) as u64) as f64 / factor) as u64
+    }
+
+    /// How many copies of a model with `weights` bytes fit next to useful batches.
+    pub fn sessions(&self, weights: u64) -> usize {
+        let shared = self.batch_limit(weights * GPU_WORKERS as u64, GPU_WORKERS, ALLOCATOR_FACTOR);
+        if shared >= MIN_SHARED_BATCH { GPU_WORKERS } else { 1 }
+    }
+}
+
+/// Sizes GPU batches while they run: from the memory that is free right now,
+/// and from what earlier batches took compared to [`batch_bytes`].
+#[derive(Debug, Clone)]
+pub struct BatchSizer {
+    /// Held by the loaded model copies.
+    model: u64,
+    /// Real memory per estimated byte, with a reserve.
+    factor: f64,
+    /// Largest estimate each session has run.
+    largest: Vec<u64>,
+    peak: u64,
+    batches: usize,
+}
+
+impl BatchSizer {
+    /// Reserve on top of the measured factor.
+    const RESERVE: f64 = 1.25;
+    /// Batches of each session before the measurement counts.
+    const WARM_UP: usize = 3;
+
+    /// `own`: held by this process now that the model is loaded, if known.
+    pub fn new(weights: u64, sessions: usize, own: Option<u64>) -> Self {
+        let expected = weights * sessions as u64;
+        // A model that has been in use also holds memory of earlier batches.
+        let model = own.map_or(expected, |o| o.min(expected / 5 * 6));
+        Self { model, factor: ALLOCATOR_FACTOR, largest: vec![0; sessions], peak: 0, batches: 0 }
+    }
+
+    /// The same after the model was reloaded: what was learned stays valid.
+    pub fn reloaded(&self, weights: u64, sessions: usize, own: Option<u64>) -> Self {
+        Self { factor: self.factor, ..Self::new(weights, sessions, own) }
+    }
+
+    pub fn factor(&self) -> f64 {
+        self.factor
+    }
+
+    /// Working memory for the next batch.
+    pub fn limit(&self, vram: Vram) -> u64 {
+        vram.batch_limit(self.model, self.largest.len(), self.factor).max(MIN_BATCH)
+    }
+
+    /// Most this process should hold.
+    pub fn allowance(&self, vram: Vram) -> u64 {
+        self.model + vram.working(self.model)
+    }
+
+    /// Whether a reload would free memory that other programs need by now:
+    /// allocators don't give memory of finished batches back.
+    pub fn should_release(&self, vram: Vram, own: u64) -> bool {
+        own > self.allowance(vram) / 10 * 11 && own.saturating_sub(self.model) > MIN_SHARED_BATCH
+    }
+
+    /// What this process holds while batches run.
+    pub fn sample(&mut self, own: u64) {
+        self.peak = self.peak.max(own);
+    }
+
+    /// A session finished a batch estimated at `bytes`.
+    pub fn finished(&mut self, session: usize, bytes: u64) {
+        self.largest[session] = self.largest[session].max(bytes);
+        self.batches += 1;
+        let used = self.peak.saturating_sub(self.model);
+        if used == 0 {
+            return; // not measured
+        }
+        let target = (used as f64 / self.largest.iter().sum::<u64>().max(1) as f64 * Self::RESERVE).clamp(1.5, 8.0);
+        let ready = self.batches >= Self::WARM_UP * self.largest.len() && self.largest.iter().all(|&b| b > 0);
+        if target > self.factor && ready {
+            self.factor = target;
+        } else if ready {
+            // In steps, so every larger size is measured before the next one.
+            self.factor = target.max(self.factor / 1.1);
+        }
+    }
 }
 
 /// Group texts by their real token counts so that each group stays within
@@ -128,21 +230,73 @@ mod tests {
         }
     }
 
+    fn vram(total: u64, others: impl Into<Option<u64>>) -> Vram {
+        Vram { total: total * GB, others: others.into().map(|o| o * GB) }
+    }
+
     #[test]
     fn models_and_batches_fit_the_gpu() {
-        for vram in [4, 6, 8, 12, 16, 24] {
-            // bge-m3 FP16 and FP32, jina-code FP16
-            for weights in [GB * 113 / 100, GB * 227 / 100, GB / 3] {
-                let n = gpu_sessions(vram * GB, weights);
-                let limit = gpu_batch_limit(vram * GB, weights, n);
-                let worst = (weights + limit * ALLOCATOR_FACTOR) * n as u64;
-                // Only FP32 bge-m3 on 4 GB can't stay within the share: its weights alone are over half.
-                let share = if vram == 4 && weights > 2 * GB { 0.75 } else { VRAM_SHARE };
-                assert!(worst as f64 <= (vram * GB) as f64 * share, "{vram} GB, weights {weights}: {worst}");
+        for total in [4, 6, 8, 12, 16, 24] {
+            for others in [None, Some(0), Some(1), Some(total / 2)] {
+                let v = vram(total, others);
+                // bge-m3 FP16 and FP32, jina-code FP16
+                for weights in [GB * 113 / 100, GB * 227 / 100, GB / 3] {
+                    let n = v.sessions(weights);
+                    let s = BatchSizer::new(weights, n, None);
+                    let worst = weights * n as u64 + (s.limit(v) as f64 * ALLOCATOR_FACTOR) as u64 * n as u64;
+                    // Hopeless cases still get the smallest batch.
+                    if v.working(weights * n as u64) < MIN_BATCH * 4 * n as u64 {
+                        assert_eq!((n, s.limit(v)), (1, MIN_BATCH));
+                        continue;
+                    }
+                    let share = if others.is_some() { MAX_SHARE } else { BLIND_SHARE };
+                    assert!(worst as f64 <= v.total as f64 * share, "{v:?}, weights {weights}: {worst}");
+                    assert!(worst + others.unwrap_or(0) * GB <= v.total, "{v:?}, weights {weights}: {worst}");
+                }
             }
         }
-        assert_eq!(gpu_sessions(16 * GB, GB * 113 / 100), 2);
-        assert_eq!(gpu_sessions(8 * GB, GB * 113 / 100), 1);
+        let m3 = GB * 113 / 100;
+        assert_eq!((vram(16, None).sessions(m3), vram(8, None).sessions(m3)), (2, 1));
+        assert_eq!((vram(16, 1).sessions(m3), vram(16, 12).sessions(m3)), (2, 1));
+    }
+
+    #[test]
+    fn batches_follow_the_free_memory() {
+        let s = BatchSizer::new(GB, 2, Some(2 * GB));
+        // 75% of what is free, but never more than 80% of the card in total.
+        assert_eq!(s.allowance(vram(16, 6)) / GB, 2 + 6);
+        let big = BatchSizer::new(5 * GB, 1, Some(5 * GB));
+        assert_eq!(big.allowance(vram(16, 0)), (16.0 * GB as f64 * 0.8) as u64);
+        assert!(s.limit(vram(16, 8)) < s.limit(vram(16, 1)));
+        assert_eq!(s.limit(vram(16, 16)), MIN_BATCH);
+        // Another program needs the memory that finished batches left behind.
+        assert!(!s.should_release(vram(16, 1), 9 * GB));
+        assert!(s.should_release(vram(16, 10), 9 * GB));
+        assert!(!s.should_release(vram(16, 14), 2 * GB + GB / 2), "only the model is left");
+    }
+
+    #[test]
+    fn the_margin_is_measured() {
+        let batch = 500 << 20;
+        let run = |real: f64, n: usize| {
+            let mut s = BatchSizer::new(GB, 2, Some(2 * GB));
+            for i in 0..n {
+                s.sample(2 * GB + (2.0 * batch as f64 * real) as u64);
+                s.finished(i % 2, batch);
+            }
+            s.factor()
+        };
+        assert_eq!(run(2.0, 5), ALLOCATOR_FACTOR, "too early");
+        assert!(run(2.0, 7) > 3.0, "in steps");
+        assert!((run(2.0, 100) - 2.5).abs() < 0.01);
+        assert_eq!(run(1.0, 100), 1.5, "some margin stays");
+        assert!((run(5.0, 6) - 6.25).abs() < 0.01, "a larger one counts at once");
+        // Nothing measured: the guess stays.
+        let mut s = BatchSizer::new(GB, 1, None);
+        (0..50).for_each(|_| s.finished(0, batch));
+        assert_eq!(s.factor(), ALLOCATOR_FACTOR);
+        // Memory left over from an earlier run is not taken for the model.
+        assert_eq!(BatchSizer::new(GB, 1, Some(9 * GB)).model, GB / 5 * 6);
     }
 
     #[test]

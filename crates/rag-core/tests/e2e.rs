@@ -934,3 +934,42 @@ async fn builds_report_the_model_version() {
         assert_eq!(shown.lock().unwrap().as_ref().unwrap().variant, variant, "shown in the progress");
     }
 }
+
+/// With a simulated GPU: batches use what is free, and when another program
+/// takes the memory the model is reloaded once and the build still completes.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn batches_make_room_for_other_programs() {
+    use rag_core::vram::Reading;
+    const GB: u64 = 1 << 30;
+    let (_d, src, engine) = fixture("a", 3);
+    for i in 0..60 {
+        let body: String = (0..120).map(|n| format!("int32 Value{i}_{n} = Compute{i}({n}, {});\n", n * i)).collect();
+        std::fs::write(src.path().join(format!("Gen{i}.cpp")), format!("void Gen{i}() {{\n{body}}}\n")).unwrap();
+    }
+    engine.update_settings(|c| {
+        c.resource_mode = rag_core::ResourceMode::Max;
+        c.embed_token_budget = 1024;
+    })
+    .unwrap();
+    let seen: Arc<Mutex<Vec<(usize, u64, u64)>>> = Default::default();
+    let s = seen.clone();
+    let progress: rag_core::ProgressFn = Arc::new(move |p| {
+        if let Some((n, m)) = p.model.as_ref().and_then(|m| Some((m.sessions, m.gpu_memory?))) {
+            s.lock().unwrap().push((n, m.limit, m.others));
+        }
+    });
+    // After a few batches another program takes 12 of the 16 GB.
+    let s = seen.clone();
+    let gpu: rag_core::sync::SimulatedGpu = Arc::new(move || {
+        let others = if s.lock().unwrap().len() > 3 { 12 * GB } else { GB };
+        Reading { total: 16 * GB, own: 6 * GB, others }
+    });
+    let opts = SyncOptions { force_full: true, progress: Some(progress), simulated_gpu: Some(gpu), ..Default::default() };
+    let r = engine.sync("a", opts).await.unwrap();
+    assert_eq!(r.reloads, 1, "not again within a minute");
+    assert_eq!(r.chunks_embedded, r.total_chunks);
+    let seen = seen.lock().unwrap();
+    let (first, last) = (seen[0], seen.last().unwrap());
+    assert!(first.1 > 10 * GB && last.1 < 4 * GB, "{first:?} {last:?}");
+}

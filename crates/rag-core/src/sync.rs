@@ -3,13 +3,14 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
 use serde::Serialize;
 
+use crate::batching::Vram;
 use crate::chunker::{chunk_file, Chunk};
 use crate::config::{AppConfig, IndexConfig};
 use crate::embedder;
@@ -67,6 +68,8 @@ pub struct Progress {
 }
 
 pub type ProgressFn = Arc<dyn Fn(&Progress) + Send + Sync>;
+/// Stands in for a GPU in tests.
+pub type SimulatedGpu = Arc<dyn Fn() -> crate::vram::Reading + Send + Sync>;
 
 #[derive(Clone, Default)]
 pub struct SyncOptions {
@@ -81,6 +84,9 @@ pub struct SyncOptions {
     /// Refuse (without touching anything) when a full (re)build is needed.
     /// Used by the MCP `reindex_path` tool.
     pub deny_full: bool,
+    /// Size batches as if this GPU did the work.
+    #[doc(hidden)]
+    pub simulated_gpu: Option<SimulatedGpu>,
 }
 
 /// Returned by a capped sync that would be too large to run inline.
@@ -144,6 +150,8 @@ pub struct SyncReport {
     pub timings: PhaseTimings,
     /// `None` when nothing had to be embedded.
     pub model: Option<embedder::RunningModel>,
+    /// How often the model was reloaded to free video memory.
+    pub reloads: usize,
 }
 
 struct Reporter {
@@ -249,13 +257,62 @@ pub async fn sync_index(paths: &Paths, index_id: &str, opts: SyncOptions) -> Res
     result
 }
 
+/// Where the use of the GPU is read, and what to assume without that.
+#[derive(Clone)]
+struct GpuWatch {
+    source: Arc<Mutex<GpuSource>>,
+    /// Video memory from the hardware detection.
+    total: u64,
+}
+
+enum GpuSource {
+    Unopened,
+    Real(Option<crate::vram::GpuMemory>),
+    Simulated(SimulatedGpu),
+}
+
+impl GpuWatch {
+    fn new(total: u64, simulated: Option<SimulatedGpu>) -> Self {
+        let source = simulated.map_or(GpuSource::Unopened, GpuSource::Simulated);
+        Self { source: Arc::new(Mutex::new(source)), total }
+    }
+
+    /// Now, with a model of `weights` bytes loaded. Also what this process
+    /// holds, if that can be measured.
+    fn read(&self, weights: u64) -> (Vram, Option<u64>) {
+        let mut source = self.source.lock().unwrap_or_else(|e| e.into_inner());
+        if let GpuSource::Unopened = *source {
+            *source = GpuSource::Real(crate::vram::GpuMemory::open());
+        }
+        let reading = match &mut *source {
+            GpuSource::Simulated(f) => Some(f()),
+            GpuSource::Real(m) => m.as_mut().and_then(|m| m.read()),
+            GpuSource::Unopened => None,
+        };
+        match reading {
+            // Without the model in it, it is the wrong GPU or a wrong reading.
+            Some(r) if r.own >= weights / 2 => (Vram { total: r.total, others: Some(r.others) }, Some(r.own)),
+            _ => (Vram { total: self.total, others: None }, None),
+        }
+    }
+
+    /// Only what this process holds; quick.
+    fn own(&self) -> u64 {
+        match &*self.source.lock().unwrap_or_else(|e| e.into_inner()) {
+            GpuSource::Simulated(f) => f().own,
+            GpuSource::Real(Some(m)) => m.own(),
+            _ => 0,
+        }
+    }
+}
+
 /// How many copies of the model to load.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Sessions {
     Fixed(usize),
-    /// As many as this much video memory allows, which depends on the variant
+    /// As many as the free video memory allows, which depends on the variant
     /// that could be loaded.
-    Fit(u64),
+    Fit(GpuWatch),
 }
 
 /// The embedding model, downloaded and loaded in the background while files are
@@ -286,13 +343,14 @@ impl ModelLoad {
             let mut sessions: Vec<embedder::SharedEmbedder> = Vec::new();
             loop {
                 let w = sessions.len();
-                let workers = match (want, sessions.first()) {
-                    (Sessions::Fixed(n), _) => n.max(1),
+                let workers = match (&want, sessions.first()) {
+                    (Sessions::Fixed(n), _) => (*n).max(1),
                     (Sessions::Fit(_), None) => 1,
-                    (Sessions::Fit(vram), Some(e)) => {
+                    (Sessions::Fit(gpu), Some(e)) => {
                         // Not held for long: only a search could be using it.
                         let weights = e.lock().unwrap_or_else(|e| e.into_inner()).weight_bytes();
-                        crate::batching::gpu_sessions(vram, weights)
+                        let gpu = gpu.clone();
+                        tokio::task::spawn_blocking(move || gpu.read(weights).0.sessions(weights)).await?
                     }
                 };
                 if w >= workers {
@@ -389,17 +447,20 @@ async fn sync_inner(
     // saved before this check or edited by hand).
     let chunk_size = cfg.chunk_size.min(spec.max_chunk_chars);
     let max_len = embedder::max_length_for_chunk_size(chunk_size, spec.multilingual);
-    let gpu = !matches!(app.execution_provider, crate::ExecutionProvider::Cpu) && crate::runtime::gpu_available();
+    let gpu = opts.simulated_gpu.is_some()
+        || !matches!(app.execution_provider, crate::ExecutionProvider::Cpu) && crate::runtime::gpu_available();
     let low = app.low_impact();
     // Batches are sized to this; `None` = the CPU or an integrated GPU does the work.
-    let vram = (gpu && !crate::runtime::integrated_gpu_only())
-        .then(|| crate::hardware::discrete_vram().unwrap_or(crate::batching::UNKNOWN_VRAM));
-    let sessions = match (app.embed_workers, vram) {
-        (0, Some(v)) if !low => Sessions::Fit(v),
+    let watch = (gpu && !crate::runtime::integrated_gpu_only()).then(|| {
+        let total = crate::hardware::discrete_vram().unwrap_or(crate::batching::UNKNOWN_VRAM);
+        GpuWatch::new(total, opts.simulated_gpu.clone())
+    });
+    let sessions = match (app.embed_workers, &watch) {
+        (0, Some(w)) if !low => Sessions::Fit(w.clone()),
         (0, _) => Sessions::Fixed(1),
         (n, _) => Sessions::Fixed(n.min(8)),
     };
-    let load_model = || ModelLoad::start(paths, &cfg, &app, max_len, sessions, cancel.clone());
+    let load_model = || ModelLoad::start(paths, &cfg, &app, max_len, sessions.clone(), cancel.clone());
     // A full build needs the model for sure (if the folder is there);
     // otherwise only once changed files are found.
     let mut model = (full && std::path::Path::new(&cfg.root_path).is_dir()).then(load_model);
@@ -736,30 +797,28 @@ async fn sync_inner(
         let mut cancelled = false;
         if !unique.is_empty() {
             let load = model.take().unwrap_or_else(load_model);
-            let (workers, waited) = load.wait(rep, &spec.id).await?;
+            let (mut workers, waited) = load.wait(rep, &spec.id).await?;
             report.timings.load_model = waited;
 
+            let variant = cfg.model_variant(&app);
+            let (weights, running) = {
+                let e = workers[0].lock().unwrap();
+                let running = embedder::RunningModel::new(&e, variant, app.execution_provider, workers.len());
+                (e.weight_bytes(), running)
+            };
+            rep.p.model = Some(running);
             // What a batch may use: video memory is the limit that matters, the
             // token budget only keeps batches at a sensible size.
-            let limit = {
-                let e = workers[0].lock().unwrap();
-                let running =
-                    embedder::RunningModel::new(&e, cfg.model_variant(&app), app.execution_provider, workers.len());
-                rep.p.model = Some(running.clone());
-                report.model = Some(running);
-                let limit = match vram {
-                    Some(v) => crate::batching::gpu_batch_limit(v, e.weight_bytes(), workers.len()),
-                    None => SYSTEM_BATCH_BYTES,
-                };
+            let mut sizer = watch.as_ref().map(|w| {
+                let (vram, own) = w.read(weights);
+                let s = crate::batching::BatchSizer::new(weights, workers.len(), own);
                 tracing::info!(
-                    "[{index_id}] {:?} model, {} session(s), up to {} MB per batch{}",
-                    e.variant,
+                    "[{index_id}] {} session(s), {vram:?}, up to {} MB per batch",
                     workers.len(),
-                    limit >> 20,
-                    vram.map_or(String::new(), |v| format!(" ({:.1} GB video memory)", v as f64 / (1u64 << 30) as f64))
+                    s.limit(vram) >> 20
                 );
-                limit
-            };
+                s
+            });
             // The budget is the total across workers: each in-flight batch gets its share.
             let total_budget = match app.embed_token_budget {
                 0 if gpu && !low => crate::batching::GPU_TOKEN_BUDGET,
@@ -776,11 +835,57 @@ async fn sync_inner(
             let mut free: Vec<usize> = (0..workers.len()).collect();
             let mut i = 0;
             let embed_t0 = Instant::now();
+            let mut sample = tokio::time::interval(GPU_SAMPLE);
+            sample.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Since when All-Index holds too much, and the last reload for that.
+            let (mut over, mut released): (Option<Instant>, Option<Instant>) = (None, None);
+            let mut release = false;
             loop {
-                while !cancelled && i < unique.len() && !free.is_empty() {
+                if release && inflight.is_empty() && !cancelled && i < unique.len() {
+                    tracing::info!("[{index_id}] reloading the model to free video memory for other programs");
+                    let before = workers.len();
+                    embedder::unload(std::mem::take(&mut workers));
+                    let load = load_model();
+                    workers = load.wait(rep, &spec.id).await?.0;
+                    free = (0..workers.len()).collect();
+                    // The same tokens in total, from however many copies fit now.
+                    budget.store(budget.load(Ordering::Relaxed) * before / workers.len(), Ordering::Relaxed);
+                    if let (Some(w), Some(s)) = (&watch, &mut sizer) {
+                        *s = s.reloaded(weights, workers.len(), w.read(weights).1);
+                    }
+                    if let Some(m) = &mut rep.p.model {
+                        m.sessions = workers.len();
+                    }
+                    report.reloads += 1;
+                    (release, over, released) = (false, None, Some(Instant::now()));
+                    rep.phase(Phase::Embedding, "Gave GPU memory back to other programs".to_string());
+                }
+                while !cancelled && !release && i < unique.len() && !free.is_empty() {
                     if cancel.load(Ordering::Relaxed) {
                         cancelled = true;
                         break;
+                    }
+                    // Other programs come and go: look before every batch.
+                    let mut limit = SYSTEM_BATCH_BYTES;
+                    if let (Some(gpu), Some(s)) = (&watch, &mut sizer) {
+                        let (vram, own) = gpu.read(weights);
+                        limit = s.limit(vram);
+                        if let Some(own) = own {
+                            s.sample(own);
+                            over = s.should_release(vram, own).then(|| over.unwrap_or_else(Instant::now));
+                            release = over.is_some_and(|t| t.elapsed() >= RELEASE_AFTER)
+                                && released.is_none_or(|t| t.elapsed() >= RELEASE_PAUSE);
+                        }
+                        if let Some(m) = &mut rep.p.model {
+                            m.gpu_memory = own.map(|used| embedder::GpuUse {
+                                used,
+                                limit: s.allowance(vram),
+                                others: vram.others.unwrap_or(0),
+                            });
+                        }
+                        if release {
+                            break;
+                        }
                     }
                     let w = free.pop().unwrap();
                     let end = crate::batching::next_batch_end(&tokens, i, budget.load(Ordering::Relaxed), app.embed_batch_size);
@@ -794,9 +899,28 @@ async fn sync_inner(
                     });
                     i = end;
                 }
-                let Some((w, ids, tok, r)) = futures::StreamExt::next(&mut inflight).await else { break };
+                let done = loop {
+                    tokio::select! {
+                        biased;
+                        done = futures::StreamExt::next(&mut inflight) => break done,
+                        _ = sample.tick(), if sizer.is_some() => {
+                            if let (Some(gpu), Some(s)) = (&watch, &mut sizer) {
+                                s.sample(gpu.own());
+                            }
+                        }
+                    }
+                };
+                let Some((w, ids, tok, r)) = done else {
+                    if release && !cancelled {
+                        continue;
+                    }
+                    break;
+                };
                 free.push(w);
-                let out = r??;
+                let (out, bytes) = r??;
+                if let Some(s) = &mut sizer {
+                    s.finished(w, bytes);
+                }
                 for (k, v) in ids.iter().zip(out) {
                     for &d in &dups[hashes[*k].as_str()] {
                         pending.push(&chunks[d], &hashes[d], v.clone());
@@ -811,6 +935,10 @@ async fn sync_inner(
                 }
             }
             report.timings.embed = embed_t0.elapsed().as_secs_f64();
+            report.model = rep.p.model.clone();
+            if let Some(s) = &sizer {
+                tracing::info!("[{index_id}] batches took up to {:.1}x their estimate, reserve included", s.factor());
+            }
         }
         if !pending.is_empty() {
             tx.send(pending).await.map_err(|_| anyhow!("writer stopped"))?;
@@ -869,18 +997,27 @@ impl WriteBatch {
 /// Working memory per batch in system RAM (CPU, integrated GPU).
 const SYSTEM_BATCH_BYTES: u64 = 1 << 30;
 
-/// Embed texts in batches of at most `limit` bytes. The caller's batches rest on
+/// How often the use of the GPU is measured while a batch runs.
+const GPU_SAMPLE: Duration = Duration::from_millis(25);
+/// All-Index holds too much for this long before the model is reloaded.
+const RELEASE_AFTER: Duration = Duration::from_secs(2);
+/// Time between two such reloads.
+const RELEASE_PAUSE: Duration = Duration::from_secs(60);
+
+/// Embed texts in batches of at most `limit` bytes. Also returns the estimate
+/// for the largest batch. The caller's batches rest on
 /// an estimate; numbers, tables and generated code have far more tokens.
 fn embed_fitting(
     e: &mut embedder::Embedder,
     texts: &[String],
     limit: u64,
     budget: &std::sync::atomic::AtomicUsize,
-) -> Result<Vec<Vec<f32>>> {
+) -> Result<(Vec<Vec<f32>>, u64)> {
     let tokens = e.count_tokens(texts)?;
     let groups = crate::batching::fit_batches(&tokens, limit, |n, len| e.batch_bytes(n, len));
+    let largest = groups.iter().map(|g| e.batch_bytes(g.len(), tokens[g[0]])).max().unwrap_or(0);
     if groups.len() == 1 {
-        return embed_split(e, texts, budget);
+        return Ok((embed_split(e, texts, budget)?, largest));
     }
     let mut out = vec![Vec::new(); texts.len()];
     for g in groups {
@@ -889,7 +1026,7 @@ fn embed_fitting(
             out[i] = v;
         }
     }
-    Ok(out)
+    Ok((out, largest))
 }
 
 /// Embed a batch; on failure (typically GPU out-of-memory) split it in half,

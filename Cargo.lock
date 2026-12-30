@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "all-index"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "anyhow",
  "chrono",
@@ -6516,7 +6516,7 @@ checksum = "dc33ff2d4973d518d823d61aa239014831e521c75da58e3df4840d3f47749d09"
 
 [[package]]
 name = "rag-core"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "anyhow",
  "blake3",
@@ -6549,6 +6549,7 @@ dependencies = [
  "tree-sitter-cpp",
  "tree-sitter-python",
  "tree-sitter-rust",
+ "windows",
  "windows-sys 0.61.2",
  "workspace-hack",
  "zip",
@@ -6557,7 +6558,7 @@ dependencies = [
 
 [[package]]
 name = "rag-mcp"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "anyhow",
  "chrono",
@@ -10051,6 +10052,8 @@ dependencies = [
  "unicode-normalization",
  "url",
  "uuid",
+ "windows",
+ "windows-core 0.62.2",
  "windows-sys 0.61.2",
  "winnow 1.0.5",
  "writeable",

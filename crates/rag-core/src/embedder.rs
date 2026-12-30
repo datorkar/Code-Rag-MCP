@@ -266,6 +266,19 @@ pub struct RunningModel {
     pub sessions: usize,
     /// Set when it does not run in the precision it should.
     pub warning: Option<String>,
+    /// While embedding, if it can be measured.
+    pub gpu_memory: Option<GpuUse>,
+}
+
+/// Video memory in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct GpuUse {
+    /// Held by All-Index.
+    pub used: u64,
+    /// Most it wants to hold right now.
+    pub limit: u64,
+    /// Taken by other programs.
+    pub others: u64,
 }
 
 impl RunningModel {
@@ -276,6 +289,7 @@ impl RunningModel {
             variant: e.variant,
             device: crate::runtime::planned_device(ep),
             sessions,
+            gpu_memory: None,
             warning: e
                 .fallback
                 .as_ref()
@@ -471,6 +485,14 @@ fn touch() {
 /// stays loaded for searches.
 pub fn drop_worker_sessions() {
     EMBEDDERS.map().retain(|k, _| k.ends_with("|w0"));
+}
+
+/// Unload these sessions, except where a search is using one.
+pub fn unload(sessions: Vec<SharedEmbedder>) {
+    EMBEDDERS.map().retain(|_, slot| match slot.try_lock() {
+        Ok(e) => !e.as_ref().is_some_and(|e| sessions.iter().any(|s| Arc::ptr_eq(s, e))),
+        Err(_) => true, // still loading: not one of these
+    });
 }
 
 /// Unload every model if none was used for `idle`. Sessions still held by a

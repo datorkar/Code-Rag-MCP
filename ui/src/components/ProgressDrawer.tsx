@@ -16,6 +16,9 @@ const PHASE_LABEL: Record<Progress["phase"], string> = {
   error: "Error",
 };
 
+/** The same unit as Task Manager. */
+const fmtGpu = (bytes: number) => `${(bytes / 2 ** 30).toFixed(1)} GB`;
+
 function fmtEta(secs: number): string {
   const s = Math.ceil(secs);
   if (s < 90) return `${s}s`;
@@ -155,6 +158,13 @@ export function ProgressDrawer({ jobs, finished, indexes, open, onToggle, onCanc
                           {p.model.name} · {p.model.variant.toUpperCase()} · {p.model.device}
                         </span>
                         {p.model.sessions > 1 && ` · ${p.model.sessions} copies`}
+                        {p.model.gpu_memory && (
+                          <span title="Limit: 75% of the memory that is free, and at most 80% of the card with the model">
+                            {" "}
+                            · GPU memory {fmtGpu(p.model.gpu_memory.used)} of {fmtGpu(p.model.gpu_memory.limit)} allowed (other
+                            programs: {fmtGpu(p.model.gpu_memory.others)})
+                          </span>
+                        )}
                       </div>
                     )}
                     {p.model?.warning && <Warning text={p.model.warning} />}

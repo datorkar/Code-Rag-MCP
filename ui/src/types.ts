@@ -65,6 +65,8 @@ export interface RunningModel {
   device: string;
   sessions: number;
   warning: string | null;
+  /** Bytes; null if it can't be measured. */
+  gpu_memory: { used: number; limit: number; others: number } | null;
 }
 
 /** A saved choice of file types and folders. */

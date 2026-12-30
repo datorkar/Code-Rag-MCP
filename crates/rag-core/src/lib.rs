@@ -23,6 +23,7 @@ pub mod share;
 pub mod snippet;
 pub mod store;
 pub mod sync;
+pub mod vram;
 pub mod walker;
 #[cfg(feature = "winml")]
 pub mod winml;
