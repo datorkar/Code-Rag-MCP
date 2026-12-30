@@ -4,6 +4,7 @@
 //! stay bounded.
 
 use std::ops::Range;
+use std::time::Duration;
 
 /// Concurrent embedding sessions on GPU (overlap CPU tokenization with GPU work).
 pub const GPU_WORKERS: usize = 2;
@@ -126,6 +127,7 @@ pub struct BatchSizer {
     largest: Vec<u64>,
     peak: u64,
     batches: usize,
+    settled: bool,
 }
 
 impl BatchSizer {
@@ -139,7 +141,7 @@ impl BatchSizer {
         let expected = weights * sessions as u64;
         // A model that has been in use also holds memory of earlier batches.
         let model = own.map_or(expected, |o| o.min(expected / 5 * 6));
-        Self { model, factor: ALLOCATOR_FACTOR, largest: vec![0; sessions], peak: 0, batches: 0 }
+        Self { model, factor: ALLOCATOR_FACTOR, largest: vec![0; sessions], peak: 0, batches: 0, settled: false }
     }
 
     /// The same after the model was reloaded: what was learned stays valid.
@@ -149,6 +151,11 @@ impl BatchSizer {
 
     pub fn factor(&self) -> f64 {
         self.factor
+    }
+
+    /// Whether the factor has been measured, so limits stay about the same.
+    pub fn settled(&self) -> bool {
+        self.settled
     }
 
     /// Working memory for the next batch.
@@ -188,22 +195,97 @@ impl BatchSizer {
             // In steps, so every larger size is measured before the next one.
             self.factor = target.max(self.factor / 1.1);
         }
+        self.settled = ready && self.factor <= target * 1.01;
     }
 }
 
-/// Group texts by their real token counts so that each group stays within
-/// `limit` bytes. Returns indices into `tokens`, longest first.
-pub fn fit_batches(tokens: &[usize], limit: u64, cost: impl Fn(usize, usize) -> u64) -> Vec<Vec<usize>> {
-    let mut order: Vec<usize> = (0..tokens.len()).collect();
-    order.sort_by_key(|&i| std::cmp::Reverse(tokens[i]));
-    let mut out: Vec<Vec<usize>> = Vec::new();
-    for i in order {
-        match out.last_mut() {
-            Some(g) if cost(g.len() + 1, tokens[g[0]]) <= limit => g.push(i),
-            _ => out.push(vec![i]),
+/// How many texts, given by their real token counts from long to short, make up
+/// the next batch: within the token budget and `limit` bytes. At least one.
+pub fn take_batch(tokens: &[usize], budget: usize, max_batch: usize, limit: u64, cost: impl Fn(usize, usize) -> u64) -> usize {
+    let n = next_batch_end(tokens, 0, budget, max_batch);
+    (1..=n).rev().find(|&n| cost(n, tokens[0]) <= limit).unwrap_or(1)
+}
+
+/// Raises the token budget as long as that makes a GPU faster: how much it
+/// takes to keep one busy differs a lot between GPUs and models.
+#[derive(Debug)]
+pub struct BudgetTuner {
+    budget: usize,
+    max: usize,
+    /// Budget and tokens per second before the current try.
+    best: Option<(usize, f64)>,
+    done: bool,
+    skip: usize,
+    started: Option<Duration>,
+    tokens: usize,
+    batches: usize,
+    secs: f64,
+}
+
+impl BudgetTuner {
+    const GAIN: f64 = 1.03;
+    /// Longer batches would make the desktop stutter.
+    const MAX_BATCH_SECS: f64 = 1.0;
+    const WINDOW: Duration = Duration::from_secs(8);
+    const MIN_BATCHES: usize = 10;
+
+    pub fn new(budget: usize) -> Self {
+        Self {
+            budget,
+            max: budget * 4,
+            best: None,
+            done: false,
+            skip: 0,
+            started: None,
+            tokens: 0,
+            batches: 0,
+            secs: 0.0,
         }
     }
-    out
+
+    /// A batch of `tokens` was finished at `now` (since any fixed moment) after
+    /// `secs`. `budget` is the one in use, which running out of memory lowers.
+    /// Returns a new one to use.
+    pub fn finished(&mut self, now: Duration, tokens: usize, secs: f64, budget: usize) -> Option<usize> {
+        if self.done || budget != self.budget {
+            self.done = true;
+            return None;
+        }
+        // Batches of the previous budget are still coming in.
+        if self.skip > 0 {
+            self.skip -= 1;
+            return None;
+        }
+        let Some(started) = self.started else {
+            self.started = Some(now);
+            return None;
+        };
+        self.tokens += tokens;
+        self.batches += 1;
+        self.secs += secs;
+        let time = now.saturating_sub(started);
+        if time < Self::WINDOW || self.batches < Self::MIN_BATCHES {
+            return None;
+        }
+        let rate = self.tokens as f64 / time.as_secs_f64();
+        let batch_secs = self.secs / self.batches as f64;
+        (self.started, self.tokens, self.batches, self.secs, self.skip) = (None, 0, 0, 0.0, GPU_WORKERS);
+        tracing::info!("token budget {}: {rate:.0} tokens/s, {batch_secs:.2}s per batch", self.budget);
+        if let Some((before, best)) = self.best {
+            if rate < best * Self::GAIN {
+                (self.budget, self.done) = (before, true);
+                return Some(before);
+            }
+        }
+        let next = self.budget * 3 / 2;
+        if next > self.max || batch_secs * 1.5 > Self::MAX_BATCH_SECS {
+            self.done = true;
+            return None;
+        }
+        self.best = Some((self.budget, rate));
+        self.budget = next;
+        Some(next)
+    }
 }
 
 #[cfg(test)]
@@ -300,19 +382,44 @@ mod tests {
     }
 
     #[test]
-    fn dense_text_is_split_by_real_tokens() {
+    fn batches_are_filled_up_to_the_limit() {
         let cost = |n, len| batch_bytes(n, len, 1024, 2);
-        // Tables have twice the tokens of code with the same length.
-        let tokens: Vec<usize> = (0..36).map(|i| if i % 2 == 0 { 1400 } else { 600 }).collect();
         let limit = 900 << 20;
-        let groups = fit_batches(&tokens, limit, cost);
-        assert!(groups.iter().all(|g| cost(g.len(), tokens[g[0]]) <= limit));
-        let mut all: Vec<usize> = groups.concat();
-        all.sort();
-        assert_eq!(all, (0..36).collect::<Vec<_>>());
+        // Tables have twice the tokens of code with the same length.
+        let mut left: Vec<usize> = (0..200).map(|i| if i % 2 == 0 { 1400 } else { 600 }).collect();
+        left.sort_by_key(|&t| std::cmp::Reverse(t));
+        while !left.is_empty() {
+            let n = take_batch(&left, 65_536, 0, limit, cost);
+            assert!(cost(n, left[0]) <= limit);
+            let more = n < left.len() && cost(n + 1, left[0]) <= limit;
+            assert!(!more || next_batch_end(&left, 0, 65_536, 0) == n, "room for more");
+            left.drain(..n);
+        }
         // Too long for the limit: still embedded, alone.
-        assert_eq!(fit_batches(&[8192, 8192], 1, cost).len(), 2);
-        assert!(fit_batches(&[], limit, cost).is_empty());
+        assert_eq!(take_batch(&[8192, 8192], 65_536, 0, 1, cost), 1);
+    }
+
+    #[test]
+    fn budget_grows_while_it_pays_off() {
+        // A GPU that is fully busy from `full` tokens per batch on.
+        let tune = |full: f64, secs: f64| {
+            let (mut budget, mut now) = (1000, 0.0);
+            let mut t = BudgetTuner::new(budget);
+            for _ in 0..2000 {
+                let took = secs * (budget as f64 / 1000.0).max(full / 1000.0);
+                now += took;
+                budget = t.finished(Duration::from_secs_f64(now), budget, took, budget).unwrap_or(budget);
+            }
+            budget
+        };
+        assert_eq!(tune(500.0, 0.1), 1000, "no gain");
+        assert_eq!(tune(2000.0, 0.1), 2250);
+        assert_eq!(tune(1e9, 1e-7), 3375, "at most four times");
+        assert_eq!(tune(1e6, 1e-3), 1000, "batches would take too long");
+        // Lowered after an out-of-memory: hands off.
+        let mut t = BudgetTuner::new(1000);
+        assert_eq!(t.finished(Duration::ZERO, 1, 0.1, 500), None);
+        assert!(t.done);
     }
 
     #[test]

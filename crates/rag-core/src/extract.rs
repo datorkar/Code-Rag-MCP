@@ -83,6 +83,11 @@ impl Format {
         matches!(self, Format::Document(_))
     }
 
+    /// Not handed to a separate process.
+    pub fn in_process(self) -> bool {
+        !matches!(self, Format::Document(k) if k != Kind::Html)
+    }
+
     pub fn has_headings(self) -> bool {
         self != Format::Source
     }
@@ -112,10 +117,17 @@ pub enum ReadError {
 
 /// Read a file as the text that gets indexed. `cancel` stops a running conversion.
 pub fn read_text(path: &Path, format: Format, cancel: Option<&AtomicBool>) -> Result<Text, ReadError> {
+    if format.in_process() {
+        return text_of(&std::fs::read(path)?, format);
+    }
+    crate::isolate::convert(path, cancel).unwrap_or_else(|| convert_file(path))
+}
+
+/// The indexed text of a file's bytes, for formats read [`Format::in_process`].
+pub fn text_of(bytes: &[u8], format: Format) -> Result<Text, ReadError> {
     match format {
-        Format::Document(Kind::Html) => convert_file(path),
-        Format::Document(_) => crate::isolate::convert(path, cancel).unwrap_or_else(|| convert_file(path)),
-        _ => decode(&std::fs::read(path)?)
+        Format::Document(kind) => convert_bytes(bytes, kind),
+        _ => decode(bytes)
             .map(|text| Text { text, ..Default::default() })
             .ok_or_else(|| ReadError::NoText("binary file".into())),
     }
@@ -124,18 +136,21 @@ pub fn read_text(path: &Path, format: Format, cancel: Option<&AtomicBool>) -> Re
 /// Convert a document in this process; the kind follows from the file name.
 pub(crate) fn convert_file(path: &Path) -> Result<Text, ReadError> {
     let kind = Kind::of(&path.to_string_lossy()).ok_or_else(|| ReadError::NoText("not a document".into()))?;
-    let bytes = std::fs::read(path)?;
+    convert_bytes(&std::fs::read(path)?, kind)
+}
+
+fn convert_bytes(bytes: &[u8], kind: Kind) -> Result<Text, ReadError> {
     let mut warnings = Vec::new();
     // Nested content needs more stack than most threads have.
     let text = std::thread::scope(|s| {
         std::thread::Builder::new()
             .stack_size(16 << 20)
             .spawn_scoped(s, || match kind {
-                Kind::Pdf => pdf(&bytes, &mut warnings),
-                Kind::Word => word(&bytes),
-                Kind::Slides => slides(&bytes, &mut warnings),
-                Kind::Sheet => sheet(&bytes, &mut warnings),
-                Kind::Html => html(&bytes),
+                Kind::Pdf => pdf(bytes, &mut warnings),
+                Kind::Word => word(bytes),
+                Kind::Slides => slides(bytes, &mut warnings),
+                Kind::Sheet => sheet(bytes, &mut warnings),
+                Kind::Html => html(bytes),
             })
             .map(|t| t.join().unwrap_or_else(|_| Err(anyhow!("the file could not be parsed"))))
     })?

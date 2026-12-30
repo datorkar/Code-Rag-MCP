@@ -469,7 +469,7 @@ async fn sync_inner(
     let mut timings = PhaseTimings::default();
     let t_scan = Instant::now();
     rep.phase(Phase::Scanning, format!("scanning {}", cfg.root_path));
-    let (files, hashed) = {
+    let (files, mut hashed) = {
         let cfg = cfg.clone();
         let cancel = cancel.clone();
         // Moved into the blocking task and handed back (no copy of a 100k-entry map).
@@ -480,6 +480,12 @@ async fn sync_inner(
         let res = tokio::task::spawn_blocking(move || -> Result<_> {
             let pool = cpu_pool(threads)?;
             let files = walker::walk(&cfg, &cancel)?;
+            if full {
+                // Everything is read below anyway: hashed there, in one go.
+                let entry = |f: &walker::WalkedFile| manifest::FileEntry { hash: String::new(), size: f.size, mtime_ns: f.mtime_ns };
+                let all = files.iter().map(|f| (f.rel_path.clone(), entry(f))).collect();
+                return Ok((files, Ok(all), prev));
+            }
             let total = files.len();
             let last = std::sync::Mutex::new(Instant::now());
             let hashed = pool.install(|| walker::hash_all(&files, &prev, &cancel, |n| {
@@ -522,7 +528,8 @@ async fn sync_inner(
         manifest.boilerplate = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
             use rayon::prelude::*;
             Ok(cpu_pool(threads)?.install(|| {
-                crate::boilerplate::detect(list.par_iter().map(|(r, p)| (r.as_str(), p.as_path())))
+                let sample = crate::boilerplate::sample(list.iter().map(|(r, p)| (r.as_str(), p.as_path())));
+                crate::boilerplate::detect(sample.into_par_iter())
             }))
         })
         .await??;
@@ -615,25 +622,21 @@ async fn sync_inner(
     rep.phase(Phase::Chunking, format!("chunking {} files", changed.len()));
     let abs: HashMap<&str, &std::path::Path> =
         files.iter().map(|f| (f.rel_path.as_str(), f.abs_path.as_path())).collect();
-    let jobs: Vec<(String, std::path::PathBuf)> = changed
+    let mut jobs: Vec<(String, std::path::PathBuf)> = changed
         .iter()
         .filter_map(|p| abs.get(p.as_str()).map(|a| (p.clone(), a.to_path_buf())))
         .collect();
+    // Large files first, or the last one keeps a single core busy at the end.
+    jobs.sort_by_cached_key(|(rel, _)| hashed.get(rel).map_or(0, |e| e.size) < LARGE_FILE);
     let overlap = if cfg.chunk_overlap >= chunk_size { chunk_size / 10 } else { cfg.chunk_overlap };
     let boilerplate: std::collections::HashSet<String> = manifest.boilerplate.iter().cloned().collect();
-    let no_text = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let partial = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let (chunks, unreadable): (Vec<Chunk>, Vec<String>) = {
-        let (no_text, partial, cfg) = (no_text.clone(), partial.clone(), cfg.clone());
-        let cancel = cancel.clone();
+    let out = {
+        let (cfg, cancel) = (cfg.clone(), cancel.clone());
         let threads = app.intra_threads();
         let (cb, base) = (rep.cb.clone(), rep.p.clone());
-        tokio::task::spawn_blocking(move || -> Result<(Vec<Chunk>, Vec<String>)> {
-            // Files are independent: chunk them in parallel, reporting progress.
-            use rayon::prelude::*;
+        tokio::task::spawn_blocking(move || {
+            let last = Mutex::new(Instant::now());
             let total = jobs.len();
-            let done = std::sync::atomic::AtomicUsize::new(0);
-            let last = std::sync::Mutex::new(Instant::now());
             let report = |n: usize| {
                 if let Some(cb) = &cb {
                     let mut last = last.lock().unwrap();
@@ -643,49 +646,17 @@ async fn sync_inner(
                     }
                 }
             };
-            let per_file: Vec<Result<Vec<Chunk>, String>> = cpu_pool(threads)?.install(|| {
-                jobs.par_iter()
-                    .map(|(rel, path)| {
-                        if cancel.load(Ordering::Relaxed) {
-                            return Ok(Vec::new());
-                        }
-                        let format = cfg.format(rel);
-                        let out = match extract::read_text(path, format, Some(&cancel)) {
-                            Ok(t) => {
-                                if !t.warnings.is_empty() {
-                                    tracing::warn!("{rel}: {}", t.warnings.join("; "));
-                                    partial.fetch_add(1, Ordering::Relaxed);
-                                }
-                                Ok(chunk_file(rel, &t.text, format, chunk_size, overlap, &boilerplate))
-                            }
-                            // Not tried again until the file changes.
-                            Err(e @ ReadError::NoText(_)) => {
-                                tracing::warn!("{rel}: {e}");
-                                no_text.fetch_add(1, Ordering::Relaxed);
-                                Ok(Vec::new())
-                            }
-                            Err(ReadError::Io(e)) => {
-                                tracing::warn!("cannot read {}: {e}", path.display());
-                                Err(rel.clone())
-                            }
-                        };
-                        report(done.fetch_add(1, Ordering::Relaxed) + 1);
-                        out
-                    })
-                    .collect()
-            });
-            check(&cancel)?;
-            let (mut chunks, mut unreadable) = (Vec::new(), Vec::new());
-            for f in per_file {
-                match f {
-                    Ok(c) => chunks.extend(c),
-                    Err(rel) => unreadable.push(rel),
-                }
-            }
-            Ok((chunks, unreadable))
+            let chunk = |rel: &str, text: &str| chunk_file(rel, text, cfg.format(rel), chunk_size, overlap, &boilerplate);
+            chunk_files(&jobs, &cpu_pool(threads)?, |rel| cfg.format(rel), chunk, full, &cancel, report)
         })
         .await??
     };
+    let Chunked { chunks, hashes, unreadable, no_text, partial, file_hashes } = out;
+    for (rel, hash) in file_hashes {
+        if let Some(e) = hashed.get_mut(&rel) {
+            e.hash = hash;
+        }
+    }
 
     let mut remaining: HashMap<String, usize> = changed.iter().map(|p| (p.clone(), 0)).collect();
     for c in &chunks {
@@ -697,8 +668,8 @@ async fn sync_inner(
         remaining.remove(p);
     }
     report.files_unreadable = unreadable.len();
-    report.files_no_text = no_text.load(Ordering::Relaxed);
-    report.files_partial = partial.load(Ordering::Relaxed);
+    report.files_no_text = no_text;
+    report.files_partial = partial;
     // Files that produced no chunks are complete already.
     for (p, n) in &remaining {
         if *n == 0 {
@@ -711,8 +682,6 @@ async fn sync_inner(
     report.timings.chunk = t_chunk.elapsed().as_secs_f64();
 
     // --- reuse cached vectors / dedupe -----------------------------------------
-    let hashes: Vec<String> =
-        chunks.iter().map(|c| blake3::hash(c.embedding_input().as_bytes()).to_hex().to_string()).collect();
     let mut vecs: Vec<Option<Vec<f32>>> = hashes.iter().map(|h| cache.get(h).cloned()).collect();
     drop(cache);
     // Unique chunks that still need embedding; duplicates ride along.
@@ -789,10 +758,10 @@ async fn sync_inner(
         // Longest first: out-of-memory shows up immediately, and the token-based
         // ETA is accurate from the start.
         unique.sort_by_key(|&i| std::cmp::Reverse(chunks[i].text.len()));
-        let tokens: Vec<usize> =
+        let tokens_est: Vec<usize> =
             unique.iter().map(|&i| crate::batching::est_tokens(chunks[i].text.len(), max_len)).collect();
         rep.p.chunks_total = unique.len();
-        rep.tokens_total = tokens.iter().sum();
+        rep.tokens_total = tokens_est.iter().sum();
 
         let mut cancelled = false;
         if !unique.is_empty() {
@@ -801,10 +770,10 @@ async fn sync_inner(
             report.timings.load_model = waited;
 
             let variant = cfg.model_variant(&app);
-            let (weights, running) = {
+            let (weights, running, cost, count) = {
                 let e = workers[0].lock().unwrap();
                 let running = embedder::RunningModel::new(&e, variant, app.execution_provider, workers.len());
-                (e.weight_bytes(), running)
+                (e.weight_bytes(), running, e.batch_cost(), Arc::new(e.token_counter()))
             };
             rep.p.model = Some(running);
             // What a batch may use: video memory is the limit that matters, the
@@ -830,10 +799,20 @@ async fn sync_inner(
             rep.phase(Phase::Embedding, reused_msg);
             rep.embed_start = Some(Instant::now());
 
+            // Only worth it where batches are not limited by hand.
+            let mut tuner = (watch.is_some() && !low && app.embed_token_budget == 0 && app.embed_batch_size == 0)
+                .then(|| crate::batching::BudgetTuner::new(budget.load(Ordering::Relaxed)));
+
+            // Texts are read into `ready` ahead of the GPU, with their real token
+            // counts: the estimate is far off for tables and generated code.
+            // Longest first, as in `unique`.
+            let mut ready: Vec<Ready> = Vec::new();
+            let mut reading: Option<tokio::task::JoinHandle<Result<Vec<usize>>>> = None;
+            let mut next_read = 0;
+
             // One batch in flight per session. Results are written as they complete.
             let mut inflight = futures::stream::FuturesUnordered::new();
             let mut free: Vec<usize> = (0..workers.len()).collect();
-            let mut i = 0;
             let embed_t0 = Instant::now();
             let mut sample = tokio::time::interval(GPU_SAMPLE);
             sample.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -841,7 +820,7 @@ async fn sync_inner(
             let (mut over, mut released): (Option<Instant>, Option<Instant>) = (None, None);
             let mut release = false;
             loop {
-                if release && inflight.is_empty() && !cancelled && i < unique.len() {
+                if release && inflight.is_empty() && !cancelled {
                     tracing::info!("[{index_id}] reloading the model to free video memory for other programs");
                     let before = workers.len();
                     embedder::unload(std::mem::take(&mut workers));
@@ -857,10 +836,19 @@ async fn sync_inner(
                         m.sessions = workers.len();
                     }
                     report.reloads += 1;
+                    tuner = None; // its measurements no longer apply
                     (release, over, released) = (false, None, Some(Instant::now()));
                     rep.phase(Phase::Embedding, "Gave GPU memory back to other programs".to_string());
                 }
-                while !cancelled && !release && i < unique.len() && !free.is_empty() {
+                if !cancelled && reading.is_none() && next_read < unique.len() && ready.len() < READY_CHUNKS {
+                    // A small first share, so the GPU starts right away.
+                    let n = if next_read == 0 { 256 } else { READY_CHUNKS };
+                    let ids = &unique[next_read..(next_read + n).min(unique.len())];
+                    let texts: Vec<String> = ids.iter().map(|&k| chunks[k].embedding_input()).collect();
+                    let count = count.clone();
+                    reading = Some(tokio::task::spawn_blocking(move || count(&texts)));
+                }
+                while !cancelled && !release && !free.is_empty() && !ready.is_empty() {
                     if cancel.load(Ordering::Relaxed) {
                         cancelled = true;
                         break;
@@ -887,39 +875,65 @@ async fn sync_inner(
                             break;
                         }
                     }
+                    let real: Vec<usize> = ready.iter().map(|r| r.tokens).collect();
+                    let n = crate::batching::take_batch(&real, budget.load(Ordering::Relaxed), app.embed_batch_size, limit, cost);
+                    if n == ready.len() && reading.is_some() {
+                        break; // more may fit
+                    }
                     let w = free.pop().unwrap();
-                    let end = crate::batching::next_batch_end(&tokens, i, budget.load(Ordering::Relaxed), app.embed_batch_size);
-                    let ids: Vec<usize> = unique[i..end].to_vec();
-                    let tok: usize = tokens[i..end].iter().sum();
+                    let bytes = cost(n, real[0]);
+                    let batch: Vec<Ready> = ready.drain(..n).collect();
+                    let ids: Vec<usize> = batch.iter().map(|r| r.id).collect();
+                    let tok = Tokens { estimated: batch.iter().map(|r| r.estimated).sum(), real: real[..n].iter().sum() };
                     let texts: Vec<String> = ids.iter().map(|&k| chunks[k].embedding_input()).collect();
                     let (e, b) = (workers[w].clone(), budget.clone());
                     inflight.push(async move {
-                        let r = tokio::task::spawn_blocking(move || embed_fitting(&mut e.lock().unwrap(), &texts, limit, &b)).await;
-                        (w, ids, tok, r)
+                        let r = tokio::task::spawn_blocking(move || {
+                            let t = Instant::now();
+                            embed_split(&mut e.lock().unwrap(), &texts, &b).map(|v| (v, t.elapsed().as_secs_f64()))
+                        })
+                        .await;
+                        (w, ids, tok, bytes, r)
                     });
-                    i = end;
+                }
+                if cancelled && inflight.is_empty() || ready.is_empty() && inflight.is_empty() && reading.is_none() {
+                    break;
+                }
+                if release && inflight.is_empty() {
+                    continue;
                 }
                 let done = loop {
                     tokio::select! {
                         biased;
-                        done = futures::StreamExt::next(&mut inflight) => break done,
-                        _ = sample.tick(), if sizer.is_some() => {
+                        counted = async { reading.as_mut().unwrap().await }, if reading.is_some() => {
+                            reading = None;
+                            let counts = counted??;
+                            for tokens in counts {
+                                let (id, estimated) = (unique[next_read], tokens_est[next_read]);
+                                ready.push(Ready { id, tokens, estimated });
+                                next_read += 1;
+                            }
+                            ready.sort_by_key(|r| std::cmp::Reverse(r.tokens));
+                            break None;
+                        }
+                        Some(done) = futures::StreamExt::next(&mut inflight), if !inflight.is_empty() => break Some(done),
+                        _ = sample.tick(), if sizer.is_some() && !inflight.is_empty() => {
                             if let (Some(gpu), Some(s)) = (&watch, &mut sizer) {
                                 s.sample(gpu.own());
                             }
                         }
                     }
                 };
-                let Some((w, ids, tok, r)) = done else {
-                    if release && !cancelled {
-                        continue;
-                    }
-                    break;
-                };
+                let Some((w, ids, tok, bytes, r)) = done else { continue };
                 free.push(w);
-                let (out, bytes) = r??;
+                let (out, secs) = r??;
                 if let Some(s) = &mut sizer {
                     s.finished(w, bytes);
+                    if let Some(t) = tuner.as_mut().filter(|_| s.settled()) {
+                        if let Some(b) = t.finished(embed_t0.elapsed(), tok.real, secs, budget.load(Ordering::Relaxed)) {
+                            budget.store(b, Ordering::Relaxed);
+                        }
+                    }
                 }
                 for (k, v) in ids.iter().zip(out) {
                     for &d in &dups[hashes[*k].as_str()] {
@@ -927,7 +941,7 @@ async fn sync_inner(
                     }
                 }
                 rep.p.chunks_embedded += ids.len();
-                rep.tokens_done += tok;
+                rep.tokens_done += tok.estimated;
                 report.chunks_embedded += ids.len();
                 rep.emit(false);
                 if pending.len() >= FLUSH_ROWS {
@@ -973,6 +987,143 @@ async fn sync_inner(
     finish(paths, index_id, &store, manifest, report, rep).await
 }
 
+/// Files read at the same time while chunking. Reading waits for the drive (and
+/// a virus scanner), not the CPU, so this does not depend on the cores.
+const READERS: usize = 32;
+/// Read, but not chunked yet. Bounds the memory for file contents.
+const READ_AHEAD: usize = 64;
+const LARGE_FILE: u64 = 256 << 10;
+
+#[derive(Default)]
+struct Chunked {
+    chunks: Vec<Chunk>,
+    /// Of what is embedded, for each chunk.
+    hashes: Vec<String>,
+    unreadable: Vec<String>,
+    no_text: usize,
+    partial: usize,
+    /// Path and content hash, if asked for.
+    file_hashes: Vec<(String, String)>,
+}
+
+#[derive(Default)]
+struct ChunkedFile {
+    chunks: Vec<(Chunk, String)>,
+    hash: Option<String>,
+    unreadable: bool,
+    no_text: bool,
+    partial: bool,
+}
+
+/// Read and chunk files: a few threads read ahead, `pool` does the CPU work.
+/// Each file is read once, also when its hash is wanted (`hash`).
+fn chunk_files(
+    jobs: &[(String, std::path::PathBuf)],
+    pool: &rayon::ThreadPool,
+    format: impl Fn(&str) -> extract::Format + Sync,
+    chunk: impl Fn(&str, &str) -> Vec<Chunk> + Sync,
+    hash: bool,
+    cancel: &AtomicBool,
+    report: impl Fn(usize) + Sync,
+) -> Result<Chunked> {
+    use rayon::prelude::*;
+    use std::sync::atomic::AtomicUsize;
+
+    // `None`: read by the converter.
+    type Content = Option<std::io::Result<Vec<u8>>>;
+    let one = |(i, content): (usize, Content)| -> (usize, ChunkedFile) {
+        let (rel, path) = &jobs[i];
+        let mut out = ChunkedFile::default();
+        let format = format(rel);
+        let text = match content {
+            _ if cancel.load(Ordering::Relaxed) => return (i, out),
+            Some(Ok(bytes)) => {
+                out.hash = hash.then(|| walker::hash_bytes(&bytes));
+                extract::text_of(&bytes, format)
+            }
+            Some(Err(e)) => Err(ReadError::Io(e)),
+            None => {
+                let file_hash = if hash { walker::hash_file(path).map(Some) } else { Ok(None) };
+                file_hash.map_err(ReadError::Io).and_then(|h| {
+                    out.hash = h;
+                    extract::read_text(path, format, Some(cancel))
+                })
+            }
+        };
+        match text {
+            Ok(t) => {
+                if !t.warnings.is_empty() {
+                    tracing::warn!("{rel}: {}", t.warnings.join("; "));
+                    out.partial = true;
+                }
+                let hashed = |c: Chunk| {
+                    let h = walker::hash_bytes(c.embedding_input().as_bytes());
+                    (c, h)
+                };
+                out.chunks = chunk(rel, &t.text).into_iter().map(hashed).collect();
+            }
+            // Not tried again until the file changes.
+            Err(e @ ReadError::NoText(_)) => {
+                tracing::warn!("{rel}: {e}");
+                out.no_text = true;
+            }
+            Err(ReadError::Io(e)) => {
+                tracing::warn!("cannot read {}: {e}", path.display());
+                out.unreadable = true;
+            }
+        }
+        (i, out)
+    };
+
+    let (next, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let mut files: Vec<(usize, ChunkedFile)> = std::thread::scope(|s| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Content)>(READ_AHEAD);
+        for _ in 0..READERS.min(jobs.len()) {
+            let (tx, next, format) = (tx.clone(), &next, &format);
+            s.spawn(move || loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some((rel, path)) = jobs.get(i).filter(|_| !cancel.load(Ordering::Relaxed)) else { break };
+                let content = format(rel).in_process().then(|| std::fs::read(path));
+                // Only fails if the pool below has panicked.
+                if tx.send((i, content)).is_err() {
+                    break;
+                }
+            });
+        }
+        drop(tx);
+        pool.install(|| {
+            // One file at a time, so no core sits idle while another has a queue.
+            rx.into_iter()
+                .par_bridge()
+                .map(|c| {
+                    let out = one(c);
+                    report(done.fetch_add(1, Ordering::Relaxed) + 1);
+                    out
+                })
+                .collect()
+        })
+    });
+    check(cancel)?;
+
+    // Same order every time, whichever file was done first.
+    files.sort_unstable_by_key(|f| f.0);
+    let mut all = Chunked::default();
+    for (i, f) in files {
+        let rel = &jobs[i].0;
+        for (c, h) in f.chunks {
+            all.chunks.push(c);
+            all.hashes.push(h);
+        }
+        if f.unreadable {
+            all.unreadable.push(rel.clone());
+        }
+        all.file_hashes.extend(f.hash.map(|h| (rel.clone(), h)));
+        all.no_text += f.no_text as usize;
+        all.partial += f.partial as usize;
+    }
+    Ok(all)
+}
+
 #[derive(Default)]
 struct WriteBatch {
     chunks: Vec<Chunk>,
@@ -1004,29 +1155,21 @@ const RELEASE_AFTER: Duration = Duration::from_secs(2);
 /// Time between two such reloads.
 const RELEASE_PAUSE: Duration = Duration::from_secs(60);
 
-/// Embed texts in batches of at most `limit` bytes. Also returns the estimate
-/// for the largest batch. The caller's batches rest on
-/// an estimate; numbers, tables and generated code have far more tokens.
-fn embed_fitting(
-    e: &mut embedder::Embedder,
-    texts: &[String],
-    limit: u64,
-    budget: &std::sync::atomic::AtomicUsize,
-) -> Result<(Vec<Vec<f32>>, u64)> {
-    let tokens = e.count_tokens(texts)?;
-    let groups = crate::batching::fit_batches(&tokens, limit, |n, len| e.batch_bytes(n, len));
-    let largest = groups.iter().map(|g| e.batch_bytes(g.len(), tokens[g[0]])).max().unwrap_or(0);
-    if groups.len() == 1 {
-        return Ok((embed_split(e, texts, budget)?, largest));
-    }
-    let mut out = vec![Vec::new(); texts.len()];
-    for g in groups {
-        let part: Vec<String> = g.iter().map(|&i| texts[i].clone()).collect();
-        for (i, v) in g.into_iter().zip(embed_split(e, &part, budget)?) {
-            out[i] = v;
-        }
-    }
-    Ok((out, largest))
+/// Chunks tokenized ahead of the GPU.
+const READY_CHUNKS: usize = 2048;
+
+/// A chunk that can go into the next batch.
+struct Ready {
+    /// Index into the chunks.
+    id: usize,
+    tokens: usize,
+    /// Tokens the progress counts with.
+    estimated: usize,
+}
+
+struct Tokens {
+    estimated: usize,
+    real: usize,
 }
 
 /// Embed a batch; on failure (typically GPU out-of-memory) split it in half,

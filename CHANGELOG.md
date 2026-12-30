@@ -9,6 +9,8 @@ What changed for users in each version. The section of a version becomes its Git
 - With the model included, All-Index uses at most 80% of the GPU's memory (was 65%). If the use can't be measured, it stays at 65%.
 - The safety margin for batches is now measured on your GPU instead of assumed, so batches can be larger where there is room.
 - The progress panel shows how much GPU memory All-Index uses, how much it allows itself, and what other programs use.
+- **Better use of fast GPUs:** batches grow as long as that makes your GPU faster, text is prepared before the GPU needs it, and batches are filled up instead of being cut into a large and a small one.
+- **Less disk work before embedding:** a full build reads every file once instead of up to three times. Reading and chunking no longer wait for each other, and all CPU cores stay busy until the end.
 
 ## 0.4.2 - 2026-12-30
 

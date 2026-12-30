@@ -402,20 +402,23 @@ impl Embedder {
     }
 
     /// Peak working memory of a batch of `n` texts padded to `len` tokens.
-    pub fn batch_bytes(&self, n: usize, len: usize) -> u64 {
+    pub fn batch_cost(&self) -> impl Fn(usize, usize) -> u64 + Copy + Send + 'static {
         let bytes = if self.variant == ModelVariant::Fp16 { 2 } else { 4 };
-        crate::batching::batch_bytes(n, len, self.spec.dim, bytes)
+        let dim = self.spec.dim;
+        move |n, len| crate::batching::batch_bytes(n, len, dim, bytes)
     }
 
-    /// Real token counts (truncated to the model's max length).
-    pub fn count_tokens(&self, texts: &[String]) -> Result<Vec<usize>> {
-        let enc = self
-            .model
-            .tokenizer
-            .encode_batch(texts.iter().map(|t| t.as_str()).collect::<Vec<_>>(), true)
-            .map_err(|e| anyhow!("tokenizing: {e}"))?;
-        // Padded to the longest text: only the mask tells the real length.
-        Ok(enc.iter().map(|e| e.get_attention_mask().iter().sum::<u32>() as usize + PREFIX_TOKENS).collect())
+    /// Counts the real tokens of texts (truncated to the model's max length),
+    /// also while the model is busy.
+    pub fn token_counter(&self) -> impl Fn(&[String]) -> Result<Vec<usize>> + Send + Sync + 'static {
+        let mut tokenizer = self.model.tokenizer.clone();
+        tokenizer.with_padding(None);
+        move |texts| {
+            let enc = tokenizer
+                .encode_batch(texts.iter().map(|t| t.as_str()).collect::<Vec<_>>(), true)
+                .map_err(|e| anyhow!("tokenizing: {e}"))?;
+            Ok(enc.iter().map(|e| e.len() + PREFIX_TOKENS).collect())
+        }
     }
 
     pub fn embed_documents(&mut self, texts: &[String], batch: usize) -> Result<Vec<Vec<f32>>> {

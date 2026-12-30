@@ -246,6 +246,10 @@ fn rel_path(root: &Path, path: &Path) -> String {
         .join("/")
 }
 
+pub fn hash_bytes(bytes: &[u8]) -> String {
+    blake3::hash(bytes).to_hex().to_string()
+}
+
 pub fn hash_file(path: &Path) -> std::io::Result<String> {
     let mut hasher = blake3::Hasher::new();
     hasher.update_mmap(path)?;
@@ -265,6 +269,8 @@ pub fn hash_all(
     let done = std::sync::atomic::AtomicUsize::new(0);
     let entries: Vec<Option<(String, FileEntry)>> = files
         .par_iter()
+        // Small shares: a started share can't be split among idle cores.
+        .with_max_len(16)
         .map(|f| {
             if cancel.load(Ordering::Relaxed) {
                 return None;

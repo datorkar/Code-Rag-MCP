@@ -129,8 +129,8 @@ export function SettingsModal({
             </label>
           </div>
           <p className="mt-1 text-xs text-zinc-500">
-            0 = auto (up to 65,536 tokens on a discrete GPU, 8,192 otherwise, no chunk cap). Batches are always kept small enough for your
-            GPU&apos;s memory and the model.
+            0 = auto. A discrete GPU starts at 65,536 tokens and gets more as long as that is faster; otherwise it is 8,192. Batches
+            are always kept small enough for the free GPU memory.
           </p>
         </div>
         <div>

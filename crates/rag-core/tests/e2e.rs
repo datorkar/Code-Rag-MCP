@@ -863,7 +863,7 @@ async fn converted_variants_match_the_original() {
                 continue;
             }
             assert_eq!(e.variant, variant, "{model}: fell back");
-            let tokens = e.count_tokens(&texts).unwrap();
+            let tokens = e.token_counter()(&texts).unwrap();
             assert!(tokens[3] >= e.spec.max_context.min(500), "tables have far more tokens than chars / 3: {tokens:?}");
             assert!(tokens[1] < 40, "padding is not counted: {tokens:?}");
             let v = e.embed_documents(&texts, texts.len()).unwrap();
@@ -943,7 +943,7 @@ async fn batches_make_room_for_other_programs() {
     use rag_core::vram::Reading;
     const GB: u64 = 1 << 30;
     let (_d, src, engine) = fixture("a", 3);
-    for i in 0..60 {
+    for i in 0..30 {
         let body: String = (0..120).map(|n| format!("int32 Value{i}_{n} = Compute{i}({n}, {});\n", n * i)).collect();
         std::fs::write(src.path().join(format!("Gen{i}.cpp")), format!("void Gen{i}() {{\n{body}}}\n")).unwrap();
     }
@@ -954,7 +954,12 @@ async fn batches_make_room_for_other_programs() {
     .unwrap();
     let seen: Arc<Mutex<Vec<(usize, u64, u64)>>> = Default::default();
     let s = seen.clone();
+    let freed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let f = freed.clone();
     let progress: rag_core::ProgressFn = Arc::new(move |p| {
+        if p.phase == rag_core::Phase::LoadingModel && !s.lock().unwrap().is_empty() {
+            f.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         if let Some((n, m)) = p.model.as_ref().and_then(|m| Some((m.sessions, m.gpu_memory?))) {
             s.lock().unwrap().push((n, m.limit, m.others));
         }
@@ -963,13 +968,35 @@ async fn batches_make_room_for_other_programs() {
     let s = seen.clone();
     let gpu: rag_core::sync::SimulatedGpu = Arc::new(move || {
         let others = if s.lock().unwrap().len() > 3 { 12 * GB } else { GB };
-        Reading { total: 16 * GB, own: 6 * GB, others }
+        let own = if freed.load(std::sync::atomic::Ordering::Relaxed) { GB } else { 6 * GB };
+        Reading { total: 16 * GB, own, others }
     });
     let opts = SyncOptions { force_full: true, progress: Some(progress), simulated_gpu: Some(gpu), ..Default::default() };
     let r = engine.sync("a", opts).await.unwrap();
-    assert_eq!(r.reloads, 1, "not again within a minute");
+    assert_eq!(r.reloads, 1);
     assert_eq!(r.chunks_embedded, r.total_chunks);
     let seen = seen.lock().unwrap();
     let (first, last) = (seen[0], seen.last().unwrap());
     assert!(first.1 > 10 * GB && last.1 < 4 * GB, "{first:?} {last:?}");
+}
+
+/// Every file is read once: hashes, chunks and what can't be read must come
+/// out the same as when an update looks at the files again.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn full_builds_store_the_hashes_updates_compare() {
+    let (_d, src, engine) = fixture("a", 150);
+    std::fs::write(src.path().join("Binary.cpp"), [0u8, 1, 2, 3]).unwrap();
+    std::fs::write(src.path().join("Empty.cpp"), "").unwrap();
+    std::fs::write(src.path().join("Large.cpp"), "int Value = Compute(1);\n".repeat(13_000)).unwrap();
+    let full = engine.sync("a", SyncOptions::default()).await.unwrap();
+    assert_eq!((full.files_added, full.files_no_text, full.files_unreadable), (152, 1, 0), "empty files are skipped");
+    // New times, same content: compared by hash.
+    for f in std::fs::read_dir(src.path()).unwrap() {
+        let f = std::fs::File::options().append(true).open(f.unwrap().path()).unwrap();
+        f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60)).unwrap();
+    }
+    let again = engine.sync("a", SyncOptions::default()).await.unwrap();
+    assert_eq!((again.files_added, again.files_modified, again.files_removed), (0, 0, 0));
+    assert_eq!(again.total_chunks, full.total_chunks);
 }

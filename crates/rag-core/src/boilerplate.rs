@@ -152,6 +152,17 @@ pub fn threshold(n_files: usize) -> usize {
     (n_files / 20).max(20)
 }
 
+/// Enough files to find headers that 5% of them share.
+const SAMPLE: usize = 4000;
+
+/// The files to look at in [`detect`]: evenly spread, as opening every file of
+/// a large source tree takes long.
+pub fn sample<'a>(files: impl Iterator<Item = (&'a str, &'a Path)>) -> Vec<(&'a str, &'a Path)> {
+    let all: Vec<_> = files.filter(|f| syntax_for(f.0).is_some()).collect();
+    let step = (all.len() / SAMPLE).max(1);
+    all.into_iter().step_by(step).collect()
+}
+
 /// Read the head of every file and return the hashes of headers shared by
 /// enough files to be boilerplate. Runs on the current rayon pool.
 pub fn detect<'a>(files: impl rayon::iter::IntoParallelIterator<Item = (&'a str, &'a Path)>) -> Vec<String> {
@@ -234,6 +245,13 @@ mod tests {
         let set: HashSet<String> = [h].into_iter().collect();
         assert_eq!(&s[content_start("a.cpp", s, &set)..], "int a;\n");
         assert_eq!(content_start("a.cpp", "// Unique doc\nint a;\n", &set), 0);
+    }
+
+    #[test]
+    fn large_trees_are_sampled() {
+        let names: Vec<String> = (0..40_010).map(|i| format!("{i}.{}", if i % 2 == 0 { "cpp" } else { "json" })).collect();
+        let pick = |n: usize| sample(names[..n].iter().map(|s| (s.as_str(), Path::new("")))).len();
+        assert_eq!((pick(5000), pick(40_010)), (2500, 4001));
     }
 
     #[test]
