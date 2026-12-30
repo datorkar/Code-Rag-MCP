@@ -2,6 +2,14 @@
 
 What changed for users in each version. The section of a version becomes its GitHub release notes, so every version needs one.
 
+## 0.4.5 - 2026-12-30
+
+### Fixed
+- Batches could stop growing too early on fast GPUs, because the time a batch waited for the other copy of the model was counted too.
+
+### New
+- The result of a build also shows the batch size it ended with, for example *batches up to 2 × 49k tokens*.
+
 ## 0.4.4 - 2026-12-30
 
 ### New

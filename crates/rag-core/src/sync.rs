@@ -150,6 +150,8 @@ pub struct SyncReport {
     pub timings: PhaseTimings,
     /// `None` when nothing had to be embedded.
     pub model: Option<embedder::RunningModel>,
+    /// Tokens per batch at the end, all copies together.
+    pub token_budget: usize,
     /// How often the model was reloaded to free video memory.
     pub reloads: usize,
 }
@@ -1021,7 +1023,7 @@ async fn sync_inner(
                 if let Some(s) = &mut sizer {
                     s.finished(w, bytes);
                     if let Some(t) = tuner.as_mut().filter(|_| s.settled()) {
-                        if let Some(b) = t.finished(embed_t0.elapsed(), tok.real, secs, budget.load(Ordering::Relaxed)) {
+                        if let Some(b) = t.finished(embed_t0.elapsed(), tok.real, secs, workers.len(), budget.load(Ordering::Relaxed)) {
                             budget.store(b, Ordering::Relaxed);
                         }
                     }
@@ -1041,6 +1043,7 @@ async fn sync_inner(
             }
             report.timings.embed = embed_t0.elapsed().as_secs_f64();
             report.model = rep.p.model.clone();
+            report.token_budget = budget.load(Ordering::Relaxed) * workers.len();
             if let Some(s) = &sizer {
                 tracing::info!("[{index_id}] batches took up to {:.1}x their estimate, reserve included", s.factor());
             }

@@ -326,7 +326,7 @@ fn start_index(
                 ok: true,
                 cancelled: false,
                 message: format!(
-                    "+{} ~{} -{} files{}{}{} · {} chunks embedded, {} reused · {} total · {:.1}s ({})",
+                    "+{} ~{} -{} files{}{}{} · {} chunks embedded, {} reused · {} total · {:.1}s ({}){}",
                     r.files_added, r.files_modified, r.files_removed,
                     if r.files_unreadable > 0 {
                         format!(" · {} could not be read (in use?), retried next time", r.files_unreadable)
@@ -343,7 +343,10 @@ fn start_index(
                     } else {
                         String::new()
                     },
-                    r.chunks_embedded, r.chunks_reused, r.total_chunks, r.duration_secs, r.timings
+                    r.chunks_embedded, r.chunks_reused, r.total_chunks, r.duration_secs, r.timings,
+                    r.model.as_ref().map_or(String::new(), |m| {
+                        format!(" · batches up to {} × {}k tokens", m.sessions, r.token_budget / m.sessions.max(1) / 1000)
+                    })
                 ),
             },
             Err(e) => FinishedEvent {

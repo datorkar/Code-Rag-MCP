@@ -244,9 +244,10 @@ impl BudgetTuner {
     }
 
     /// A batch of `tokens` was finished at `now` (since any fixed moment) after
-    /// `secs`. `budget` is the one in use, which running out of memory lowers.
+    /// `secs`, shared with the batches of `copies - 1` other sessions, as they
+    /// take turns on the GPU. `budget` is the one in use, which running out of memory lowers.
     /// Returns a new one to use.
-    pub fn finished(&mut self, now: Duration, tokens: usize, secs: f64, budget: usize) -> Option<usize> {
+    pub fn finished(&mut self, now: Duration, tokens: usize, secs: f64, copies: usize, budget: usize) -> Option<usize> {
         if self.done || budget != self.budget {
             self.done = true;
             return None;
@@ -262,7 +263,7 @@ impl BudgetTuner {
         };
         self.tokens += tokens;
         self.batches += 1;
-        self.secs += secs;
+        self.secs += secs / copies.max(1) as f64;
         let time = now.saturating_sub(started);
         if time < Self::WINDOW || self.batches < Self::MIN_BATCHES {
             return None;
@@ -408,7 +409,7 @@ mod tests {
             for _ in 0..2000 {
                 let took = secs * (budget as f64 / 1000.0).max(full / 1000.0);
                 now += took;
-                budget = t.finished(Duration::from_secs_f64(now), budget, took, budget).unwrap_or(budget);
+                budget = t.finished(Duration::from_secs_f64(now), budget, took, 1, budget).unwrap_or(budget);
             }
             budget
         };
@@ -416,9 +417,18 @@ mod tests {
         assert_eq!(tune(2000.0, 0.1), 2250);
         assert_eq!(tune(1e9, 1e-7), 3375, "at most four times");
         assert_eq!(tune(1e6, 1e-3), 1000, "batches would take too long");
+        // An RTX 4080 with bge-m3: 1.05 s per batch, as two copies take turns.
+        let (mut budget, mut now) = (32_768, 0.0);
+        let mut t = BudgetTuner::new(budget);
+        for _ in 0..200 {
+            let gpu = 0.52 * (budget as f64 / 32_768.0).powf(0.8);
+            now += gpu;
+            budget = t.finished(Duration::from_secs_f64(now), budget, gpu * 2.0, 2, budget).unwrap_or(budget);
+        }
+        assert_eq!(budget, 49_152, "waiting for the other copy doesn't count");
         // Lowered after an out-of-memory: hands off.
         let mut t = BudgetTuner::new(1000);
-        assert_eq!(t.finished(Duration::ZERO, 1, 0.1, 500), None);
+        assert_eq!(t.finished(Duration::ZERO, 1, 0.1, 1, 500), None);
         assert!(t.done);
     }
 
